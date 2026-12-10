@@ -1,0 +1,45 @@
+name: Build
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_HOME: ${{ github.workspace }}/build/cargo
+      RUSTUP_HOME: ${{ github.workspace }}/build/rustup
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check tracked paths
+        run: |
+          ignored=$(git ls-files -ci --exclude-standard)
+          if [[ -n "$ignored" ]]; then
+            printf 'Ignored paths are tracked:\n%s\n' "$ignored" >&2
+            exit 1
+          fi
+      - name: Install pinned Node.js
+        run: |
+          node_archive="node-v$(cat .node-version)-linux-x64"
+          node_url="https://nodejs.org/dist/v$(cat .node-version)"
+          mkdir -p build/downloads build/tools
+          cd build/downloads
+          curl -fsSLO --retry 3 "$node_url/$node_archive.tar.xz"
+          curl -fsSLO --retry 3 "$node_url/SHASUMS256.txt"
+          grep -F "  $node_archive.tar.xz" SHASUMS256.txt | sha256sum --check -
+          tar -xJf "$node_archive.tar.xz" -C ../tools
+          echo "$GITHUB_WORKSPACE/build/tools/$node_archive/bin" >> "$GITHUB_PATH"
+      - name: Type-check and build the console
+        run: node scripts/web.mjs
+      - name: Format, lint and build the service
+        run: |
+          cargo fmt --check
+          cargo clippy --locked -- -D warnings
+          cargo build --locked
