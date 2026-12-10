@@ -1,0 +1,329 @@
+use crate::{account::admin, api::*};
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{Path, Query, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use tokio::io::AsyncWriteExt;
+use tokio_util::io::ReaderStream;
+
+const LIMIT: i64 = 128 * 1024 * 1024;
+const QUOTA: i64 = 512 * 1024 * 1024;
+
+pub fn routes() -> Router<App> {
+    Router::new()
+        .route("/api/files", get(list).post(directory))
+        .route("/api/files/upload", post(upload))
+        .route("/api/files/settings", post(settings))
+        .route("/api/files/{id}", get(download).patch(edit).delete(remove))
+        .route("/public/files/{id}", get(public))
+}
+pub async fn clean(app: &App) -> std::io::Result<()> {
+    use std::io::Error;
+    let staging = app.objects.join("staging");
+    tokio::fs::create_dir_all(&staging).await?;
+    let mut pending = tokio::fs::read_dir(staging).await?;
+    while let Some(entry) = pending.next_entry().await? {
+        if entry.file_type().await?.is_file()
+            && entry.path().extension().is_some_and(|ext| ext == "part")
+        {
+            tokio::fs::remove_file(entry.path()).await?;
+        }
+    }
+    let mut entries = tokio::fs::read_dir(&app.objects).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !entry.file_type().await?.is_file() {
+            continue;
+        }
+        if name.ends_with(".part")
+            || valid_id(name)
+                && !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM files WHERE id=? AND directory=0)",
+                )
+                .bind(name)
+                .fetch_one(&app.db)
+                .await
+                .map_err(Error::other)?
+        {
+            tokio::fs::remove_file(entry.path()).await?;
+        }
+    }
+    Ok(())
+}
+fn valid_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+fn filename(name: &str) -> Result<&str> {
+    if name.is_empty()
+        || name.len() > 255
+        || [".", ".."].contains(&name)
+        || name.contains(['/', '\\'])
+        || name.chars().any(char::is_control)
+    {
+        return Err(bad("文件名称无效"));
+    }
+    Ok(name)
+}
+#[derive(Serialize, sqlx::FromRow)]
+struct Entry {
+    id: String,
+    parent: Option<String>,
+    name: String,
+    directory: bool,
+    bytes: i64,
+    published: bool,
+}
+#[derive(Deserialize)]
+struct Folder {
+    parent: Option<String>,
+}
+#[derive(Deserialize)]
+struct New {
+    parent: Option<String>,
+    name: String,
+}
+async fn parent(app: &App, id: Option<&str>) -> Result<()> {
+    if let Some(id) = id
+        && !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE id=? AND directory=1)",
+        )
+        .bind(id)
+        .fetch_one(&app.db)
+        .await?
+    {
+        return Err(missing());
+    }
+    Ok(())
+}
+async fn list(State(a): State<App>, h: HeaderMap, Query(q): Query<Folder>) -> Result<Json<Value>> {
+    admin(&a, &h).await?;
+    parent(&a, q.parent.as_deref()).await?;
+    let entries: Vec<Entry> =
+        sqlx::query_as("SELECT * FROM files WHERE parent IS ? ORDER BY directory DESC,name")
+            .bind(&q.parent)
+            .fetch_all(&a.db)
+            .await?;
+    let folders: Vec<Entry> = sqlx::query_as("SELECT * FROM files WHERE directory=1 ORDER BY name")
+        .fetch_all(&a.db)
+        .await?;
+    let used: i64 = sqlx::query_scalar("SELECT coalesce(sum(bytes),0) FROM files")
+        .fetch_one(&a.db)
+        .await?;
+    let enabled: bool = sqlx::query_scalar("SELECT public_enabled FROM file_settings WHERE id=1")
+        .fetch_one(&a.db)
+        .await?;
+    Ok(Json(
+        json!({"entries":entries,"folders":folders,"used":used,"quota":QUOTA,"limit":LIMIT,"public_enabled":enabled}),
+    ))
+}
+async fn directory(State(a): State<App>, h: HeaderMap, Json(q): Json<New>) -> Result<Json<Value>> {
+    same_origin(&a, &h)?;
+    admin(&a, &h).await?;
+    let _lock = a.file_lock.lock().await;
+    parent(&a, q.parent.as_deref()).await?;
+    let id = token();
+    sqlx::query("INSERT INTO files(id,parent,name,directory) VALUES (?,?,?,1)")
+        .bind(&id)
+        .bind(q.parent)
+        .bind(filename(&q.name)?)
+        .execute(&a.db)
+        .await?;
+    Ok(Json(json!({"id":id})))
+}
+struct Staging(PathBuf);
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+async fn upload(
+    State(a): State<App>,
+    h: HeaderMap,
+    Query(q): Query<New>,
+    body: Body,
+) -> Result<Json<Value>> {
+    same_origin(&a, &h)?;
+    admin(&a, &h).await?;
+    filename(&q.name)?;
+    let guard = a.file_lock.clone().lock_owned().await;
+    parent(&a, q.parent.as_deref()).await?;
+    let used: i64 = sqlx::query_scalar("SELECT coalesce(sum(bytes),0) FROM files")
+        .fetch_one(&a.db)
+        .await?;
+    let allowance = LIMIT.min(QUOTA - used);
+    let id = token();
+    if h.get(header::CONTENT_LENGTH)
+        .and_then(|n| n.to_str().ok())
+        .and_then(|n| n.parse::<u64>().ok())
+        .is_some_and(|n| n > allowance.max(0) as u64)
+    {
+        return Err(Error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "超过单文件限制或文件库容量",
+        ));
+    }
+    let path = a.objects.join("staging").join(format!("{id}.part"));
+    let mut file = tokio::fs::File::from_std(std::fs::File::create_new(&path)?);
+    let stage = Staging(path);
+    let size = tokio::time::timeout(std::time::Duration::from_secs(300), async {
+        let mut size = 0;
+        let mut body = body;
+        use axum::body::HttpBody;
+        while let Some(frame) =
+            std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await
+        {
+            if let Ok(bytes) = frame.map_err(|_| bad("上传已中断"))?.into_data() {
+                size += bytes.len() as i64;
+                if size > allowance {
+                    return Err(Error(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "超过单文件限制或文件库容量",
+                    ));
+                }
+                file.write_all(&bytes).await?;
+            }
+        }
+        file.sync_all().await?;
+        Ok(size)
+    })
+    .await
+    .map_err(|_| Error(StatusCode::REQUEST_TIMEOUT, "上传超时"))??;
+    drop(file);
+    // Once all bytes have arrived, finish the database and file commit even
+    // if the client disconnects before receiving its response.
+    tokio::spawn(async move {
+        let _guard = guard;
+        commit_upload(a, q, id, stage, size).await
+    })
+    .await
+    .map_err(|_| internal())?
+}
+
+async fn commit_upload(
+    a: App,
+    q: New,
+    id: String,
+    stage: Staging,
+    size: i64,
+) -> Result<Json<Value>> {
+    let mut tx = a.db.begin().await?;
+    sqlx::query("INSERT INTO files(id,parent,name,directory,bytes) VALUES (?,?,?,0,?)")
+        .bind(&id)
+        .bind(&q.parent)
+        .bind(&q.name)
+        .bind(size)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("INSERT OR IGNORE INTO deliveries(channel,operation) SELECT name,? FROM notification_channels WHERE enabled=1 AND file_saved=1").bind(&id).execute(&mut *tx).await.unwrap_or_else(|_| {
+        tracing::warn!("File notification could not be queued"); Default::default()
+    });
+    let object = a.objects.join(&id);
+    tokio::fs::rename(&stage.0, &object).await?;
+    if let Err(error) = tx.commit().await {
+        let _ = tokio::fs::remove_file(object).await;
+        return Err(error.into());
+    }
+    Ok(Json(json!({"id":id,"bytes":size})))
+}
+#[derive(Deserialize)]
+struct Edit {
+    name: String,
+    parent: Option<String>,
+    published: Option<bool>,
+}
+async fn edit(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(q): Json<Edit>,
+) -> Result<Json<Value>> {
+    same_origin(&a, &h)?;
+    admin(&a, &h).await?;
+    let _lock = a.file_lock.lock().await;
+    parent(&a, q.parent.as_deref()).await?;
+    if let Some(target)=&q.parent && sqlx::query_scalar::<_,bool>("WITH RECURSIVE descendants(id) AS (SELECT ? UNION ALL SELECT f.id FROM files f JOIN descendants d ON d.id=f.parent) SELECT EXISTS(SELECT 1 FROM descendants WHERE id=?)").bind(&id).bind(target).fetch_one(&a.db).await? {
+        return Err(bad("不能移动到自身或其子目录"));
+    }
+    if sqlx::query("UPDATE files SET name=?,parent=?,published=CASE WHEN directory=0 THEN coalesce(?,published) ELSE 0 END WHERE id=?").bind(filename(&q.name)?).bind(q.parent).bind(q.published).bind(id).execute(&a.db).await?.rows_affected()!=1 {return Err(missing());}
+    Ok(done())
+}
+async fn remove(State(a): State<App>, h: HeaderMap, Path(id): Path<String>) -> Result<Json<Value>> {
+    same_origin(&a, &h)?;
+    admin(&a, &h).await?;
+    let _lock = a.file_lock.lock().await;
+    let mut tx = a.db.begin().await?;
+    let ids:Vec<(String,bool)>=sqlx::query_as("WITH RECURSIVE subtree(id,directory) AS (SELECT id,directory FROM files WHERE id=? UNION ALL SELECT f.id,f.directory FROM files f JOIN subtree s ON f.parent=s.id) SELECT * FROM subtree").bind(&id).fetch_all(&mut *tx).await?;
+    if ids.is_empty() {
+        return Err(missing());
+    }
+    sqlx::query("WITH RECURSIVE subtree(id) AS (SELECT id FROM files WHERE id=? UNION ALL SELECT f.id FROM files f JOIN subtree s ON f.parent=s.id) DELETE FROM files WHERE id IN (SELECT id FROM subtree)").bind(id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    for (id, dir) in ids {
+        if !dir && tokio::fs::remove_file(a.objects.join(id)).await.is_err() {
+            tracing::warn!("File cleanup deferred until restart");
+        }
+    }
+    Ok(done())
+}
+#[derive(Deserialize)]
+struct Settings {
+    public_enabled: bool,
+}
+async fn settings(
+    State(a): State<App>,
+    h: HeaderMap,
+    Json(q): Json<Settings>,
+) -> Result<Json<Value>> {
+    same_origin(&a, &h)?;
+    admin(&a, &h).await?;
+    sqlx::query("UPDATE file_settings SET public_enabled=? WHERE id=1")
+        .bind(q.public_enabled)
+        .execute(&a.db)
+        .await?;
+    Ok(done())
+}
+async fn download(State(a): State<App>, h: HeaderMap, Path(id): Path<String>) -> Result<Response> {
+    admin(&a, &h).await?;
+    stream(a, id, false).await
+}
+async fn public(State(a): State<App>, Path(id): Path<String>) -> Result<Response> {
+    stream(a, id, true).await
+}
+async fn stream(a: App, id: String, public: bool) -> Result<Response> {
+    if !valid_id(&id) {
+        return Err(missing());
+    }
+    let (name,size):(String,i64)=sqlx::query_as("SELECT name,bytes FROM files WHERE id=? AND directory=0 AND (NOT ? OR (published=1 AND (SELECT public_enabled FROM file_settings WHERE id=1)=1))").bind(&id).bind(public).fetch_optional(&a.db).await?.ok_or_else(missing)?;
+    let file = tokio::fs::File::open(a.objects.join(id)).await?;
+    let encoded: String = url::form_urlencoded::byte_serialize(name.as_bytes())
+        .collect::<String>()
+        .replace('+', "%20");
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    h.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&format!("attachment; filename*=UTF-8''{encoded}"))
+            .map_err(|_| internal())?,
+    );
+    h.insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from_str(&size.to_string()).map_err(|_| internal())?,
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    Ok((h, Body::from_stream(ReaderStream::new(file))).into_response())
+}

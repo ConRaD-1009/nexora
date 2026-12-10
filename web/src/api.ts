@@ -1,0 +1,31 @@
+export async function api<T = unknown>(path: string, method = 'GET', data?: unknown): Promise<T> {
+  const raw = data instanceof File
+  const response = await fetch('/api/' + path, {
+    method, cache: 'no-store',
+    headers: data === undefined || raw ? undefined : { 'Content-Type': 'application/json' },
+    body: data === undefined ? undefined : raw ? data : JSON.stringify(data),
+  })
+  if (!response.ok) {
+    const detail = await response.json().catch(() => ({}))
+    throw new Error(detail.error || `请求失败（${response.status}）`)
+  }
+  return response.json() as Promise<T>
+}
+
+interface Ceremony {
+  id: string
+  options: { publicKey: Record<string, unknown> }
+}
+
+async function passkey(path: string, create: boolean, name?: string) {
+  const {id, options} = await api<Ceremony>('account/passkeys/' + path, 'POST', name ? { name } : undefined)
+  if (!window.PublicKeyCredential) throw new Error('此浏览器或访问地址不支持通行密钥，请使用 HTTPS 或本机地址。')
+  const credential = create
+    ? await navigator.credentials.create({publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(options.publicKey as unknown as PublicKeyCredentialCreationOptionsJSON)})
+    : await navigator.credentials.get({publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(options.publicKey as unknown as PublicKeyCredentialRequestOptionsJSON)})
+  if (!(credential instanceof PublicKeyCredential)) throw new Error('未取得通行密钥')
+  await api('account/passkeys/' + path, 'PUT', {id, credential: credential.toJSON()})
+}
+
+export const registerPasskey = () => passkey('register', true)
+export const loginPasskey = (name: string) => passkey('login', false, name)

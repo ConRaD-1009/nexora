@@ -12,9 +12,10 @@ if (process.versions.node !== expectedNode) {
 const web = join(root, 'web')
 const staging = join(root, 'build', 'web')
 const stagedSource = join(staging, 'src')
+const stagedPublic = join(staging, 'public')
 mkdirSync(staging, { recursive: true })
 if (relative(staging, realpathSync(staging)) ||
-    (existsSync(stagedSource) && relative(stagedSource, realpathSync(stagedSource)))) {
+    [stagedSource, stagedPublic].some(path => existsSync(path) && relative(path, realpathSync(path)))) {
   throw new Error('The frontend staging paths must be inside the project build directory.')
 }
 
@@ -23,6 +24,8 @@ for (const name of ['package.json', 'package-lock.json', 'index.html', 'tsconfig
 }
 rmSync(stagedSource, { recursive: true, force: true })
 cpSync(join(web, 'src'), stagedSource, { recursive: true })
+rmSync(stagedPublic, { recursive: true, force: true })
+cpSync(join(web, 'public'), stagedPublic, { recursive: true })
 
 function npm(args) {
   const options = {

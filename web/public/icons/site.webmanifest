@@ -1,0 +1,21 @@
+{
+  "name": "Nexora",
+  "short_name": "Nexora",
+  "icons": [
+    {
+      "src": "/icons/nexora-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/nexora-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ],
+  "display": "standalone",
+  "background_color": "#F2F8FF",
+  "theme_color": "#F2F8FF"
+}

@@ -44,3 +44,8 @@ vitest.config.*
 jest.config.*
 playwright.config.*
 cypress.config.*
+
+# Initial setup and local instance lock
+setup-code
+setup-code.tmp
+instance.lock

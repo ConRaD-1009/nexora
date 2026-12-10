@@ -1,0 +1,531 @@
+pub(crate) mod passkeys;
+use crate::api::*;
+use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::{HeaderMap, HeaderValue, header},
+    routing::{get, post},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use totp_rs::{Algorithm, Secret, TOTP};
+
+const TTL: i64 = 43200;
+static HASH_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+pub fn routes() -> Router<App> {
+    Router::new()
+        .merge(passkeys::routes())
+        .route("/setup", get(status).post(enroll))
+        .route("/login", post(login))
+        .route("/logout", post(logout))
+        .route("/me", get(me))
+        .route("/password", post(change_password))
+        .route("/mfa", post(mfa_start).put(mfa_enable))
+        .route("/sessions/revoke", post(revoke))
+        .route("/users", get(users).post(invite))
+        .route("/users/{id}", post(manage))
+}
+
+pub async fn bootstrap(app: &App) -> Result<()> {
+    if sqlx::query_scalar::<_, i64>("SELECT count(*) FROM users")
+        .fetch_one(&app.db)
+        .await?
+        != 0
+    {
+        clear_setup_file(app);
+        return Ok(());
+    }
+    let code = token();
+    sqlx::query("INSERT INTO enrollment VALUES (?,NULL,unixepoch()+900) ON CONFLICT DO UPDATE SET digest=excluded.digest, expires=excluded.expires")
+        .bind(digest(&code)).execute(&app.db).await?;
+    use std::io::Write;
+    let tmp = app.setup_file.with_file_name("setup-code.tmp");
+    if tmp.try_exists()? {
+        std::fs::remove_file(&tmp)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    writeln!(file, "{code}")?;
+    file.sync_all()?;
+    drop(file);
+    if app.setup_file.try_exists()? {
+        std::fs::remove_file(&app.setup_file)?;
+    }
+    std::fs::rename(tmp, &app.setup_file)?;
+    tracing::info!(path = %app.setup_file.display(), "Initial setup code is available for 15 minutes");
+    Ok(())
+}
+
+fn clear_setup_file(app: &App) {
+    if let Err(e) = std::fs::remove_file(&app.setup_file)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!("Unable to remove consumed setup code file");
+    }
+}
+
+pub(super) fn cookie(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::COOKIE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .find_map(|pair| pair.trim().strip_prefix("nexora_session="))
+}
+pub(super) fn set_cookie(app: &App, value: &str, age: i64) -> Result<HeaderMap> {
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&format!(
+            "nexora_session={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={age}{}",
+            if app.secure { "; Secure" } else { "" }
+        ))
+        .map_err(|_| internal())?,
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(h)
+}
+pub type User = (i64, String, String);
+pub async fn user(app: &App, h: &HeaderMap) -> Result<User> {
+    sqlx::query_as("SELECT u.id,u.name,u.role FROM users u JOIN sessions s ON s.user_id=u.id WHERE s.digest=? AND s.expires>unixepoch() AND u.active=1")
+    .bind(digest(cookie(h).ok_or_else(denied)?)).fetch_optional(&app.db).await?.ok_or_else(denied)
+}
+pub async fn admin(app: &App, h: &HeaderMap) -> Result<i64> {
+    let (id, _, role) = user(app, h).await?;
+    if role != "admin" {
+        return Err(Error(axum::http::StatusCode::FORBIDDEN, "需要管理员权限"));
+    }
+    Ok(id)
+}
+async fn status(State(a): State<App>) -> Result<Json<Value>> {
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM users")
+        .fetch_one(&a.db)
+        .await?;
+    Ok(Json(json!({"setup_required":count==0})))
+}
+pub(super) fn name(s: &str) -> Result<&str> {
+    let s = s.trim();
+    if s.is_empty() || s.len() > 80 || s.contains(':') || s.chars().any(char::is_control) {
+        return Err(bad("用户名无效"));
+    }
+    Ok(s)
+}
+fn busy() -> Error {
+    Error(
+        axum::http::StatusCode::TOO_MANY_REQUESTS,
+        "登录尝试过多，请稍后重试",
+    )
+}
+async fn hash(password: String) -> Result<String> {
+    if !(12..=256).contains(&password.len()) {
+        return Err(bad("密码需为 12 到 256 字节"));
+    }
+    let slot = HASH_SLOTS.try_acquire().map_err(|_| busy())?;
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        Argon2::default()
+            .hash_password(
+                password.as_bytes(),
+                &SaltString::generate(&mut rand::rngs::OsRng),
+            )
+            .map(|h| h.to_string())
+            .map_err(|_| internal())
+    })
+    .await
+    .map_err(|_| internal())?
+}
+#[derive(Deserialize)]
+struct Enrollment {
+    code: String,
+    name: Option<String>,
+    password: String,
+}
+async fn enroll(
+    State(a): State<App>,
+    h: HeaderMap,
+    Json(input): Json<Enrollment>,
+) -> Result<Json<Value>> {
+    same_origin(&a, &h)?;
+    let code = digest(&input.code);
+    if !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM enrollment WHERE digest=? AND expires>unixepoch())",
+    )
+    .bind(&code)
+    .fetch_one(&a.db)
+    .await?
+    {
+        return Err(denied());
+    }
+    let password = hash(input.password).await?;
+    let mut tx = a.db.begin().await?;
+    let (target,): (Option<i64>,) = sqlx::query_as(
+        "DELETE FROM enrollment WHERE digest=? AND expires>unixepoch() RETURNING user_id",
+    )
+    .bind(code)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(denied)?;
+    if let Some(id) = target {
+        if sqlx::query("UPDATE users SET password=? WHERE id=? AND active=1")
+            .bind(password)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            != 1
+        {
+            return Err(denied());
+        }
+    } else {
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM users")
+            .fetch_one(&mut *tx)
+            .await?;
+        if count != 0 {
+            return Err(denied());
+        }
+        sqlx::query("INSERT INTO users(name,role,password) VALUES (?,'admin',?)")
+            .bind(name(input.name.as_deref().unwrap_or_default())?)
+            .bind(password)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    if target.is_none() {
+        clear_setup_file(&a);
+    }
+    Ok(done())
+}
+#[derive(Deserialize)]
+struct Login {
+    name: String,
+    password: String,
+    code: Option<String>,
+}
+fn otp(secret: &str, account: &str) -> Result<TOTP> {
+    TOTP::new(
+        Algorithm::SHA1,
+        6,
+        1,
+        30,
+        Secret::Encoded(secret.to_owned())
+            .to_bytes()
+            .map_err(|_| internal())?,
+        Some("Nexora".into()),
+        account.into(),
+    )
+    .map_err(|_| internal())
+}
+fn otp_step(t: &TOTP, code: &str) -> Result<Option<i64>> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| internal())?
+        .as_secs()
+        / 30;
+    Ok((now.saturating_sub(1)..=now + 1)
+        .find(|step| t.generate(step * 30) == code)
+        .map(|s| s as i64))
+}
+async fn login(
+    State(a): State<App>,
+    h: HeaderMap,
+    Json(input): Json<Login>,
+) -> Result<(HeaderMap, Json<Value>)> {
+    same_origin(&a, &h)?;
+    if input.password.len() > 256 {
+        return Err(denied());
+    }
+    let (id, pw, secret): (i64, String, Option<String>) = sqlx::query_as(
+        "SELECT id,password,totp FROM users WHERE name=? AND active=1 AND password IS NOT NULL",
+    )
+    .bind(name(&input.name)?)
+    .fetch_optional(&a.db)
+    .await?
+    .ok_or_else(denied)?;
+    let current = pw.clone();
+    check_password(&a, id, pw, input.password).await?;
+    let mut tx = a.db.begin().await?;
+    let raw = token();
+    if sqlx::query("INSERT INTO sessions SELECT ?,id,unixepoch()+? FROM users WHERE id=? AND active=1 AND password=? AND totp IS ?").bind(digest(&raw)).bind(TTL).bind(id).bind(current).bind(&secret).execute(&mut *tx).await?.rows_affected()!=1 {return Err(denied());}
+    if let Some(secret) = secret {
+        let code = input.code.as_deref().ok_or_else(denied)?;
+        let secret = String::from_utf8(crate::notifications::open(
+            &a,
+            &format!("totp:{id}"),
+            &secret,
+        )?)
+        .map_err(|_| internal())?;
+        let used = if let Some(step) = otp_step(&otp(&secret, &input.name)?, code)? {
+            sqlx::query("UPDATE users SET last_totp_step=? WHERE id=? AND last_totp_step<?")
+                .bind(step)
+                .bind(id)
+                .bind(step)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+        } else {
+            sqlx::query("DELETE FROM recovery_codes WHERE user_id=? AND digest=?")
+                .bind(id)
+                .bind(digest(code))
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+        };
+        if used != 1 {
+            return Err(denied());
+        }
+    }
+    sqlx::query("DELETE FROM login_attempts WHERE user_id=?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM sessions WHERE expires<=unixepoch()")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok((set_cookie(&a, &raw, TTL)?, done()))
+}
+async fn check_password(a: &App, id: i64, pw: String, password: String) -> Result<()> {
+    if password.len() > 256 {
+        return Err(denied());
+    }
+    let slot = HASH_SLOTS.try_acquire().map_err(|_| busy())?;
+    let attempt: Option<i64> = sqlx::query_scalar("INSERT INTO login_attempts VALUES (?,1,unixepoch()+300) ON CONFLICT(user_id) DO UPDATE SET attempts=CASE WHEN expires<=unixepoch() THEN 1 ELSE attempts+1 END,expires=CASE WHEN expires<=unixepoch() THEN unixepoch()+300 ELSE expires END WHERE expires<=unixepoch() OR attempts<10 RETURNING attempts").bind(id).fetch_optional(&a.db).await?;
+    if attempt.is_none() {
+        return Err(busy());
+    }
+    let verified = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        PasswordHash::new(&pw).is_ok_and(|hash| {
+            Argon2::default()
+                .verify_password(password.as_bytes(), &hash)
+                .is_ok()
+        })
+    })
+    .await
+    .map_err(|_| internal())?;
+    if !verified {
+        return Err(denied());
+    }
+    Ok(())
+}
+#[derive(Deserialize)]
+struct ChangePassword {
+    current: String,
+    replacement: String,
+}
+
+async fn change_password(
+    State(a): State<App>,
+    h: HeaderMap,
+    Json(q): Json<ChangePassword>,
+) -> Result<(HeaderMap, Json<Value>)> {
+    same_origin(&a, &h)?;
+    let (id, _, _) = user(&a, &h).await?;
+    let stored: String = sqlx::query_scalar(
+        "SELECT password FROM users WHERE id=? AND active=1 AND password IS NOT NULL",
+    )
+    .bind(id)
+    .fetch_optional(&a.db)
+    .await?
+    .ok_or_else(denied)?;
+    check_password(&a, id, stored.clone(), q.current).await?;
+    let replacement = hash(q.replacement).await?;
+    let mut tx = a.db.begin().await?;
+    if sqlx::query("UPDATE users SET password=? WHERE id=? AND password=? AND active=1 AND EXISTS(SELECT 1 FROM sessions WHERE user_id=? AND digest=? AND expires>unixepoch())").bind(replacement).bind(id).bind(stored).bind(id).bind(digest(cookie(&h).ok_or_else(denied)?)).execute(&mut *tx).await?.rows_affected()!=1 {return Err(denied());}
+    sqlx::query("DELETE FROM sessions WHERE user_id=?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM login_attempts WHERE user_id=?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok((set_cookie(&a, "", 0)?, done()))
+}
+
+async fn logout(State(a): State<App>, h: HeaderMap) -> Result<(HeaderMap, Json<Value>)> {
+    same_origin(&a, &h)?;
+    if let Some(raw) = cookie(&h) {
+        sqlx::query("DELETE FROM sessions WHERE digest=?")
+            .bind(digest(raw))
+            .execute(&a.db)
+            .await?;
+    }
+    Ok((set_cookie(&a, "", 0)?, done()))
+}
+async fn me(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>> {
+    let (id, name, role) = user(&a, &h).await?;
+    let mfa: bool = sqlx::query_scalar("SELECT totp IS NOT NULL FROM users WHERE id=?")
+        .bind(id)
+        .fetch_one(&a.db)
+        .await?;
+    Ok(Json(json!({"id":id,"name":name,"role":role,"mfa":mfa})))
+}
+async fn revoke(State(a): State<App>, h: HeaderMap) -> Result<(HeaderMap, Json<Value>)> {
+    same_origin(&a, &h)?;
+    let (id, _, _) = user(&a, &h).await?;
+    sqlx::query("DELETE FROM sessions WHERE user_id=?")
+        .bind(id)
+        .execute(&a.db)
+        .await?;
+    Ok((set_cookie(&a, "", 0)?, done()))
+}
+async fn users(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>> {
+    admin(&a, &h).await?;
+    let rows: Vec<(i64, String, String, bool)> =
+        sqlx::query_as("SELECT id,name,role,active FROM users ORDER BY id")
+            .fetch_all(&a.db)
+            .await?;
+    Ok(Json(json!(
+        rows.into_iter()
+            .map(
+                |(id, name, role, active)| json!({"id":id,"name":name,"role":role,"active":active})
+            )
+            .collect::<Vec<_>>()
+    )))
+}
+async fn issue(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, id: i64) -> Result<String> {
+    let code = token();
+    sqlx::query("DELETE FROM enrollment WHERE user_id=?")
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("INSERT INTO enrollment VALUES (?,?,unixepoch()+86400)")
+        .bind(digest(&code))
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(code)
+}
+#[derive(Deserialize)]
+struct Invite {
+    name: String,
+}
+async fn invite(
+    State(a): State<App>,
+    h: HeaderMap,
+    Json(input): Json<Invite>,
+) -> Result<Json<Value>> {
+    same_origin(&a, &h)?;
+    admin(&a, &h).await?;
+    let mut tx = a.db.begin().await?;
+    let id: i64 =
+        sqlx::query_scalar("INSERT INTO users(name,role) VALUES (?,'member') RETURNING id")
+            .bind(name(&input.name)?)
+            .fetch_one(&mut *tx)
+            .await?;
+    let code = issue(&mut tx, id).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"code":code})))
+}
+#[derive(Deserialize)]
+struct Manage {
+    action: String,
+}
+async fn manage(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(id): Path<i64>,
+    Json(input): Json<Manage>,
+) -> Result<Json<Value>> {
+    same_origin(&a, &h)?;
+    let actor = admin(&a, &h).await?;
+    if actor == id {
+        return Err(bad("不能在此停用或重置当前管理员"));
+    }
+    let reset = match input.action.as_str() {
+        "reset" => true,
+        "disable" => false,
+        _ => return Err(bad("未知操作")),
+    };
+    let mut tx = a.db.begin().await?;
+    if sqlx::query("UPDATE users SET active=?,password=NULL,totp=NULL,last_totp_step=-1 WHERE id=? AND role='member'").bind(reset).bind(id).execute(&mut *tx).await?.rows_affected()!=1 {return Err(missing());}
+    for query in [
+        "DELETE FROM sessions WHERE user_id=?",
+        "DELETE FROM enrollment WHERE user_id=?",
+        "DELETE FROM recovery_codes WHERE user_id=?",
+        "DELETE FROM passkeys WHERE user_id=?",
+        "DELETE FROM login_attempts WHERE user_id=?",
+    ] {
+        sqlx::query(query).bind(id).execute(&mut *tx).await?;
+    }
+    let result = if reset {
+        Json(json!({"code":issue(&mut tx,id).await?}))
+    } else {
+        done()
+    };
+    tx.commit().await?;
+    Ok(result)
+}
+async fn mfa_start(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>> {
+    same_origin(&a, &h)?;
+    let (_, name, _) = user(&a, &h).await?;
+    let secret = Secret::generate_secret().to_encoded().to_string();
+    let uri = otp(&secret, &name)?.get_url();
+    Ok(Json(json!({"secret":secret,"uri":uri})))
+}
+#[derive(Deserialize)]
+struct Mfa {
+    secret: String,
+    code: String,
+}
+async fn mfa_enable(
+    State(a): State<App>,
+    h: HeaderMap,
+    Json(input): Json<Mfa>,
+) -> Result<Json<Value>> {
+    same_origin(&a, &h)?;
+    let (id, name, _) = user(&a, &h).await?;
+    if input.secret.len() != 32
+        || !input
+            .secret
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b))
+    {
+        return Err(bad("密钥无效"));
+    }
+    let step = otp_step(&otp(&input.secret, &name)?, &input.code)?.ok_or_else(denied)?;
+    let mut tx = a.db.begin().await?;
+    if sqlx::query(
+        "UPDATE users SET totp=?,last_totp_step=? WHERE id=? AND totp IS NULL AND active=1",
+    )
+    .bind(crate::notifications::seal(
+        &a,
+        &format!("totp:{id}"),
+        input.secret.as_bytes(),
+    )?)
+    .bind(step)
+    .bind(id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        != 1
+    {
+        return Err(bad("已启用二步验证"));
+    }
+    let mut codes = vec![];
+    for _ in 0..8 {
+        let code = token()[..20].to_owned();
+        sqlx::query("INSERT INTO recovery_codes VALUES (?,?)")
+            .bind(digest(&code))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        codes.push(code);
+    }
+    sqlx::query("DELETE FROM sessions WHERE user_id=? AND digest<>?")
+        .bind(id)
+        .bind(digest(cookie(&h).ok_or_else(denied)?))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Json(json!({"codes":codes})))
+}
