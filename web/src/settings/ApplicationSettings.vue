@@ -7,14 +7,14 @@ import PageHeader from '../ui/PageHeader.vue'
 import SettingsRow from '../ui/SettingsRow.vue'
 import TaskFeedback from '../ui/TaskFeedback.vue'
 
-const props = defineProps<{ app:'filedock'|'authdock' }>()
+const props = defineProps<{ app:'filedock'|'authdock'; readOnly?:boolean }>()
 defineEmits<{ back: [] }>()
 const labels = { filedock:'FileDock', authdock:'AuthDock' }
 const events = { filedock:'文件保存成功', authdock:'用户确认应用授权' }
 const channels = { bark:'Bark', webhook:'HTTPS Webhook', smtp:'SMTP' }
 type Channel = { name:keyof typeof channels; enabled:boolean; subscribed:boolean }
 type Settings = {
-  storage: null | { used:number; quota_mib:number; public_enabled:boolean; limit_mib:number; max_quota_mib:number }
+  storage: null | { used?:number; quota_mib:number; public_enabled:boolean; limit_mib:number; max_quota_mib?:number }
   notifications: { system_enabled:boolean; app_allowed:boolean; event_enabled:boolean; channels:Channel[] }
 }
 const loaded = ref<Settings>()
@@ -55,6 +55,7 @@ async function load() {
   selected.value = value.notifications.channels.filter(c => c.subscribed).map(c => c.name)
 }
 function save() {
+  if (props.readOnly) return
   return run(async () => {
     const storage = loaded.value?.storage
     await api(path, 'PUT', {
@@ -77,9 +78,9 @@ function save() {
   })
 }
 function submit() {
-  if (!dirty.value || busy.value) return
+  if (props.readOnly || !dirty.value || busy.value) return
   const storage = loaded.value?.storage
-  if (storage && (typeof quota.value !== 'number' || quota.value * 1024 * 1024 < storage.used)) {
+  if (storage && (typeof quota.value !== 'number' || quota.value * 1024 * 1024 < (storage.used ?? 0))) {
     quotaError.value = '配额不能低于文件库已用空间。'
     document.querySelector<HTMLInputElement>('[data-file-quota]')?.focus()
     return
@@ -94,7 +95,7 @@ onMounted(() => void run(load))
 
 <template>
   <div class="stack">
-    <PageHeader :title="labels[app] + ' 设置'" description="这些选项仅影响当前应用。">
+    <PageHeader :title="labels[app] + ' 设置'" :description="readOnly ? '只读。应用设置由系统管理员管理。' : '这些选项仅影响当前应用。'">
       <template #action><button type="button" @click="$emit('back')">返回设置</button></template>
     </PageHeader>
     <TaskFeedback :message="error" tone="error" />
@@ -103,11 +104,29 @@ onMounted(() => void run(load))
       <p v-if="busy" role="status">正在获取应用设置…</p>
       <button v-else type="button" @click="run(load)">重新获取应用设置</button>
     </section>
+    <template v-else-if="readOnly">
+      <section v-if="loaded.storage" class="panel">
+        <h2>储存空间与分发</h2>
+        <dl class="summary">
+          <div><dt>文件库配额</dt><dd class="data-number">{{ loaded.storage.quota_mib }} MiB</dd></div>
+          <div><dt>单文件上限</dt><dd class="data-number">{{ loaded.storage.limit_mib }} MiB</dd></div>
+          <div><dt>公开分发</dt><dd>{{ loaded.storage.public_enabled ? '已开启' : '已关闭' }}</dd></div>
+        </dl>
+      </section>
+      <section class="panel">
+        <h2>通知</h2>
+        <dl class="summary">
+          <div><dt>应用通知</dt><dd>{{ loaded.notifications.app_allowed ? '已允许' : '未允许' }}</dd></div>
+          <div><dt>{{ events[app] }}</dt><dd>{{ loaded.notifications.event_enabled ? '已启用' : '已停用' }}</dd></div>
+        </dl>
+        <p v-if="!loaded.notifications.system_enabled" class="field-hint">系统通知已暂停。</p>
+      </section>
+    </template>
     <form v-else class="stack" @submit.prevent="submit">
       <section v-if="loaded.storage" class="panel">
         <h2>储存空间与分发</h2>
         <SettingsRow label="文件库配额（MiB）" :error="quotaError"
-          :hint="'已用 ' + formatSize(loaded.storage.used) + '。单文件上限 ' + loaded.storage.limit_mib + ' MiB。'">
+          :hint="'已用 ' + formatSize(loaded.storage.used ?? 0) + '。单文件上限 ' + loaded.storage.limit_mib + ' MiB。'">
           <template #default="{ id, describedBy, invalid }">
             <input :id="id" v-model.number="quota" data-file-quota type="number" min="1" :max="loaded.storage.max_quota_mib"
               required :aria-invalid="invalid" :aria-describedby="describedBy" @input="quotaError = ''" />
@@ -142,6 +161,6 @@ onMounted(() => void run(load))
         <div class="actions"><button type="submit" class="primary" :disabled="!dirty || busy">保存应用设置</button></div>
       </section>
     </form>
-    <ConfirmDialog :request="confirmation" @confirm="confirmation = null; void save()" @dismiss="confirmation = null" />
+    <ConfirmDialog v-if="!readOnly" :request="confirmation" @confirm="confirmation = null; void save()" @dismiss="confirmation = null" />
   </div>
 </template>

@@ -22,7 +22,7 @@ pub fn routes() -> Router<App> {
         .route("/clients/{id}/grants", get(grants))
         .route("/clients/{id}/grants/{user}", delete(revoke))
         .route("/grants", get(my_grants))
-        .route("/grants/{id}", delete(revoke_own))
+        .route("/grants/{id}", delete(revoke_own_admin))
 }
 #[derive(sqlx::FromRow, Serialize)]
 struct Client {
@@ -253,6 +253,20 @@ async fn my_grants(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>> {
         json!({"grants":rows.into_iter().map(|(id,name,profile)|json!({"id":id,"name":name,"profile":profile})).collect::<Vec<_>>()}),
     ))
 }
+pub(super) fn personal_routes() -> Router<App> {
+    Router::new().route("/authdock-grants/{id}", delete(revoke_own))
+}
+
+async fn revoke_own_admin(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    same_origin(&a, &h)?;
+    let user = account::admin(&a, &h).await?;
+    remove_grant(&a, &id, user).await
+}
+
 async fn revoke_own(
     State(a): State<App>,
     h: HeaderMap,

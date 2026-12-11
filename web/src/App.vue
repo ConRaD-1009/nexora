@@ -6,6 +6,7 @@ import UsersPage from './account/UsersPage.vue'
 import { errorText, type User } from './account/types'
 import { api, ApiError } from './api'
 import FileDock from './FileDock.vue'
+import ReadableFiles from './files/ReadableFiles.vue'
 import AuthDockAdmin from './authdock/AuthDockAdmin.vue'
 import GrantedApps from './authdock/GrantedApps.vue'
 import Notifications from './Notifications.vue'
@@ -51,14 +52,20 @@ const apps = [
   { key:'fileSettings', label:'FileDock', detail:'储存配额、公开分发与通知' },
   { key:'authSettings', label:'AuthDock', detail:'应用授权通知' },
 ]
-const settingsGroups = [{ title:'系统设置', entries:systems }, { title:'应用设置', entries:apps }]
+const settingsGroups = computed(() => [
+  ...(admin.value ? [{ title:'系统设置', entries:systems }] : []),
+  { title:'应用设置', entries:apps },
+])
+const adminOnly = new Set<Page>(['runtime','users','notifications','audit','logs','backup','upgrade'])
+const toolLabels = computed(() => admin.value ? { files:labels.files, authdock:labels.authdock }
+  : { files:'FileDock 公开文件', authdock:'AuthDock 已授权应用' })
+const pageTitle = computed(() => page.value === 'files' || page.value === 'authdock' ? toolLabels.value[page.value] : labels[page.value])
+
 const groups = computed<NavGroup[]>(() => [
   { key:'home', items:[{key:'home', label:labels.home, icon:'home'}] },
-  ...(admin.value ? [
-    { key:'tools', label:'工具', icon:'folder', items:[{ key:'files', label:labels.files }, { key:'authdock', label:labels.authdock }] },
-    { key:'logs', items:[{key:'logs', label:labels.logs, icon:'logs'}] },
-    { key:'settings', items:[{key:'settings', label:labels.settings, icon:'settings'}] },
-  ] : []),
+  { key:'tools', label:'工具', icon:'folder', items:[{ key:'files', label:toolLabels.value.files }, { key:'authdock', label:toolLabels.value.authdock }] },
+  ...(admin.value ? [{ key:'logs', items:[{key:'logs', label:labels.logs, icon:'logs'}] }] : []),
+  { key:'settings', items:[{key:'settings', label:labels.settings, icon:'settings'}] },
   { key:'account', items:[{ key:'account', label:labels.account, icon:'user' }] },
 ])
 const section = computed(() => ['files', 'authdock'].includes(page.value) ? '工具' :
@@ -158,7 +165,7 @@ onBeforeUnmount(() => window.removeEventListener('popstate', onPopstate))
 </script>
 
 <template>
-  <AppShell :authenticated="Boolean(current)" :groups="groups" :current="activePage" :title="labels[page]"
+  <AppShell :authenticated="Boolean(current)" :groups="groups" :current="activePage" :title="pageTitle"
     :section="section" :user="current?.name" :role="admin ? '管理员' : '成员'"
     :version="admin ? health?.version : undefined" :busy="busy" @navigate="open" @logout="logout">
     <TaskFeedback :message="error" tone="error" />
@@ -204,26 +211,46 @@ onBeforeUnmount(() => window.removeEventListener('popstate', onPopstate))
           </div>
         </section>
       </div>
-      <div v-else class="stack"><GrantedApps /><section class="panel workbench-card">
-        <div class="card-heading"><span class="card-symbol"><UiIcon name="user" /></span><h2>个人账户</h2></div>
-        <p class="muted">管理自己的登录方式、通行密钥和会话。</p>
-        <div class="actions"><button class="plain" @click="open('account')">打开个人账户<UiIcon name="arrow" /></button></div>
-      </section></div>
+      <div v-else class="stack">
+        <section class="panel">
+          <h2>只读工具</h2>
+          <div class="available-tool">
+            <span class="card-symbol"><UiIcon name="folder" /></span>
+            <div><strong>FileDock</strong><p class="muted">浏览与下载管理员已公开分发的文件。</p></div>
+            <button type="button" class="plain" aria-label="打开 FileDock 公开文件" @click="open('files')"><UiIcon name="arrow" /></button>
+          </div>
+          <div class="available-tool">
+            <span class="card-symbol"><UiIcon name="user" /></span>
+            <div><strong>AuthDock</strong><p class="muted">查看已由本人授权的外部应用。</p></div>
+            <button type="button" class="plain" aria-label="打开 AuthDock 已授权应用" @click="open('authdock')"><UiIcon name="arrow" /></button>
+          </div>
+        </section>
+        <section class="panel workbench-card">
+          <div class="card-heading"><span class="card-symbol"><UiIcon name="user" /></span><h2>个人账户</h2></div>
+          <p class="muted">管理自己的登录方式、通行密钥和会话。</p>
+          <div class="actions"><button class="plain" @click="open('account')">打开个人账户<UiIcon name="arrow" /></button></div>
+        </section>
+      </div>
     </template>
     <AccountPage v-else-if="page === 'account'" :user="current" @signed-out="signedOut" @user-updated="current = $event" />
+    <template v-else-if="!admin && adminOnly.has(page)">
+      <PageHeader title="无权访问" description="此页面仅对系统管理员开放。" />
+      <section class="panel"><button class="primary" @click="open('home')">返回工作台</button></section>
+    </template>
     <UsersPage v-else-if="page === 'users'" @signed-out="signedOut" @back="open('settings')" />
     <RuntimePage v-else-if="page === 'runtime' || page === 'backup'" :key="page" :backup="page === 'backup'" @back="open('settings')" />
     <OperationRecords v-else-if="page === 'audit'" @back="open('settings')" />
-    <template v-else-if="!admin">
-      <PageHeader title="无权访问" description="此页面仅对管理员开放。" />
-      <section class="panel"><button class="primary" @click="open('home')">返回工作台</button></section>
-    </template>
     <SystemLogs v-else-if="page === 'logs'" @back="open('home')" />
-    <SettingsIndex v-else-if="page === 'settings'" :descriptors="settingsGroups" @navigate="open" />
+    <SettingsIndex v-else-if="page === 'settings'" :read-only="!admin" :descriptors="settingsGroups" @navigate="open" />
     <ApplicationSettings v-else-if="page === 'fileSettings' || page === 'authSettings'" :key="page"
-      :app="page === 'fileSettings' ? 'filedock' : 'authdock'" @back="open('settings')" />
+      :app="page === 'fileSettings' ? 'filedock' : 'authdock'" :read-only="!admin" @back="open('settings')" />
     <UpgradeSettings v-else-if="page === 'upgrade'" />
-    <AuthDockAdmin v-else-if="page === 'authdock'" />
+    <AuthDockAdmin v-else-if="page === 'authdock' && admin" />
+    <template v-else-if="page === 'authdock'">
+      <PageHeader title="AuthDock 已授权应用" description="只读。查看本人已授权的应用及授权范围。个人授权可在个人账户中撤销。" />
+      <GrantedApps />
+    </template>
+    <ReadableFiles v-else-if="page === 'files' && !admin" />
     <template v-else-if="page === 'notifications'">
       <PageHeader title="通知" description="管理通知通道与查看投递记录。" />
       <Notifications />

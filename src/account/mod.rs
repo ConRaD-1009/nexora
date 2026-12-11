@@ -17,6 +17,7 @@ static HASH_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4)
 pub fn routes() -> Router<App> {
     Router::new()
         .merge(passkeys::routes())
+        .merge(crate::tools::authdock::personal_routes())
         .route("/setup", get(status).post(enroll))
         .route("/setup/verify", post(verify_setup))
         .route("/login", post(login))

@@ -1,5 +1,8 @@
 use crate::db;
-use crate::{account::admin, api::*};
+use crate::{
+    account::{admin, user},
+    api::*,
+};
 use axum::{
     Json, Router,
     body::Body,
@@ -68,6 +71,7 @@ pub async fn update_storage(
 pub fn routes() -> Router<App> {
     Router::new()
         .route("/api/files", get(list).post(directory))
+        .route("/api/files/readable", get(readable))
         .route("/api/files/upload", post(upload))
         .route("/api/files/capacity", get(capacity_detail))
         .route("/api/files/settings", post(settings))
@@ -185,6 +189,24 @@ async fn list(State(a): State<App>, h: HeaderMap, Query(q): Query<Folder>) -> Re
         "quota":capacity.quota,"limit":capacity.limit,"public_enabled":enabled}),
     ))
 }
+async fn readable(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>> {
+    user(&a, &h).await?;
+    let files: Vec<(String, String, i64)> = db::query_as(
+        "SELECT id,name,bytes FROM files
+         WHERE directory=0 AND published=1
+           AND (SELECT public_enabled FROM file_settings WHERE id=1)=1
+         ORDER BY name,id",
+    )
+    .fetch_all(&a.db)
+    .await?;
+    Ok(Json(json!(
+        files
+            .into_iter()
+            .map(|(id, name, bytes)| { json!({"id":id,"name":name,"bytes":bytes}) })
+            .collect::<Vec<_>>()
+    )))
+}
+
 #[derive(Serialize)]
 struct Capacity {
     used: i64,
@@ -398,8 +420,8 @@ async fn settings(
     Ok(done())
 }
 async fn download(State(a): State<App>, h: HeaderMap, Path(id): Path<String>) -> Result<Response> {
-    admin(&a, &h).await?;
-    stream(a, id, false).await
+    let (_, _, role) = user(&a, &h).await?;
+    stream(a, id, role != "admin").await
 }
 async fn public(State(a): State<App>, Path(id): Path<String>) -> Result<Response> {
     stream(a, id, true).await

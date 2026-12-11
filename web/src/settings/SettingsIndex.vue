@@ -2,12 +2,12 @@
 import PageHeader from '../ui/PageHeader.vue'
 import UiIcon from '../ui/UiIcon.vue'
 
-defineProps<{ descriptors: { title: string; entries: { key:string; label:string; detail:string }[] }[] }>()
+defineProps<{ readOnly?:boolean; descriptors: { title: string; entries: { key:string; label:string; detail:string }[] }[] }>()
 defineEmits<{ navigate: [key:string] }>()
 </script>
 
 <template>
-  <PageHeader title="设置" description="管理 Nexora 系统选项和各应用的权限。" />
+  <PageHeader title="设置" :description="readOnly ? '可查看应用设置，系统设置和修改操作仅对管理员开放。' : '管理 Nexora 系统选项和各应用的权限。'" />
   <div class="stack">
     <section v-for="group in descriptors" :key="group.title" class="panel settings-group">
       <h2>{{ group.title }}</h2>

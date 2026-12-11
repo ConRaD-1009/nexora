@@ -1,5 +1,5 @@
 use crate::{
-    account::admin,
+    account::{admin, user},
     api::*,
     notifications::{Event, policy},
     tools::filedock,
@@ -37,15 +37,18 @@ async fn application(
     h: HeaderMap,
     Path(app): Path<Application>,
 ) -> Result<Json<Value>> {
-    admin(&a, &h).await?;
+    let (_, _, role) = user(&a, &h).await?;
     let mut tx = a.db.read().await?;
-    let notifications = policy::application(&mut tx, app.event()).await?;
+    let notifications = policy::application(&mut tx, app.event(), role == "admin").await?;
     let storage = if matches!(app, Application::Filedock) {
         let value = filedock::storage(&mut tx).await?;
-        Some(
-            json!({"used":value.used,"quota_mib":value.quota_mib,"public_enabled":value.public_enabled,
-            "limit_mib":filedock::LIMIT_MIB,"max_quota_mib":filedock::MAX_QUOTA_MIB}),
-        )
+        let mut settings = json!({"quota_mib":value.quota_mib,"public_enabled":value.public_enabled,
+            "limit_mib":filedock::LIMIT_MIB});
+        if role == "admin" {
+            settings["used"] = json!(value.used);
+            settings["max_quota_mib"] = json!(filedock::MAX_QUOTA_MIB);
+        }
+        Some(settings)
     } else {
         None
     };

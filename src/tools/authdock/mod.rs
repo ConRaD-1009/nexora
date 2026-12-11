@@ -13,6 +13,10 @@ pub fn routes() -> Router<App> {
     )
 }
 
+pub fn personal_routes() -> Router<App> {
+    management::personal_routes()
+}
+
 fn parse_redirect(raw: &str) -> Result<Url> {
     if raw.len() > 2048
         || !raw.is_ascii()

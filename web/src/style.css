@@ -549,3 +549,9 @@ html.dialog-scroll-lock { overflow: hidden; }
 @media (max-width: 480px) {
   .log-keyword { grid-column: 1 / -1; }
 }
+
+.readonly-file { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: var(--space-3); }
+.readonly-file > .ui-icon { color: var(--color-muted); }
+.readonly-file-name { min-width: 0; overflow-wrap: anywhere; }
+.readonly-file-name small { display: block; }
+.readonly-file a { min-height: var(--target); min-width: var(--target); display: grid; place-items: center; }

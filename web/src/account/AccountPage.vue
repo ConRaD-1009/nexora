@@ -211,6 +211,6 @@ onMounted(() => void run(async () => {
       <button v-else-if="!busy" class="plain" @click="run(loadSessions)">重新获取会话</button>
     </section>
   </div>
-  <div class="operations-section"><GrantedApps /></div>
+  <div class="operations-section"><GrantedApps personal /></div>
   <ConfirmDialog :request="confirm" @confirm="confirmAction" @dismiss="confirm = null" />
 </template>

@@ -75,7 +75,11 @@ pub struct AppNotifications {
     channels: Vec<AppChannel>,
 }
 
-pub async fn application(tx: &mut db::Transaction, event: Event) -> Result<AppNotifications> {
+pub async fn application(
+    tx: &mut db::Transaction,
+    event: Event,
+    reveal_channels: bool,
+) -> Result<AppNotifications> {
     let (app_allowed, event_enabled) = db::query_as(
         "SELECT app_allowed,event_enabled FROM notification_event_preferences WHERE event=?",
     )
@@ -83,9 +87,13 @@ pub async fn application(tx: &mut db::Transaction, event: Event) -> Result<AppNo
     .fetch_one(&mut *tx)
     .await?;
     let system_enabled = system_enabled(&mut *tx).await?;
-    let channels: Vec<(String, bool, bool)> = db::query_as(event.channel_queries().0)
-        .fetch_all(tx)
-        .await?;
+    let channels: Vec<(String, bool, bool)> = if reveal_channels {
+        db::query_as(event.channel_queries().0)
+            .fetch_all(tx)
+            .await?
+    } else {
+        Vec::new()
+    };
     Ok(AppNotifications {
         app_allowed,
         event_enabled,
