@@ -12,7 +12,12 @@ use tokio::{io::AsyncWriteExt, process::Command};
 
 const INBOX: &str = "/var/lib/nexora-workbench/upgrade-inbox";
 const RESULT: &str = "/var/lib/nexora-upgrade/result.json";
-const KEYRING: &str = "/etc/nexora-upgrade/trustedkeys.gpg";
+// 与安装服务保持同一优先级。旧配置只在安装包没有公钥环时使用。
+const KEYRINGS: [&str; 3] = [
+    "/etc/nexora-upgrade/override.gpg",
+    "/usr/share/nexora-workbench/release-keys.gpg",
+    "/etc/nexora-upgrade/trustedkeys.gpg",
+];
 const MAX_PACKAGE: usize = 128 * 1024 * 1024;
 pub const MAX_SIGNATURE: usize = 4096;
 
@@ -47,13 +52,28 @@ pub async fn installed() -> Option<String> {
     Some(v.to_owned())
 }
 
+async fn trusted_keyring() -> Result<&'static str> {
+    for path in KEYRINGS {
+        match tokio::fs::symlink_metadata(path).await {
+            Ok(info) if info.is_file() => return Ok(path),
+            Ok(_) => return Err(bad("可信发布公钥环必须是普通文件")),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Err(bad("此实例尚未配置可信发布公钥"))
+}
+
 pub async fn available(installed: &str) -> bool {
+    let Ok(keyring) = trusted_keyring().await else {
+        return false;
+    };
     let running = env!("CARGO_PKG_VERSION");
     (installed == running
         || installed
             .strip_prefix(running)
             .is_some_and(|rest| rest.starts_with('-')))
-        && tokio::fs::File::open(KEYRING).await.is_ok()
+        && tokio::fs::File::open(keyring).await.is_ok()
         && Path::new("/usr/bin/sqv").is_file()
         && Path::new("/usr/lib/systemd/system/nexora-upgrade.path").is_file()
         && Path::new("/run/systemd/system").is_dir()
@@ -157,8 +177,10 @@ impl Upload {
     pub async fn queue(mut self, installed: &str, expected: Option<&str>) -> Result<String> {
         let signature = self.folder.join("package.sig");
         let deb = self.folder.join("package.deb");
+        // 验签只能使用当前已安装的公钥环，不能提前信任候选包中的公钥。
+        let keyring = trusted_keyring().await?;
         let verified = command("/usr/bin/sqv")
-            .args(["--keyring", KEYRING, "--signature-file"])
+            .args(["--keyring", keyring, "--signature-file"])
             .arg(signature)
             .arg(&deb)
             .stdout(Stdio::null())

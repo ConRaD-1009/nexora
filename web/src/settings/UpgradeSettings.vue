@@ -168,7 +168,7 @@ onUnmounted(() => window.clearInterval(poll))
           <div><dt>当前版本</dt><dd class="data-number">{{ state.installed }}</dd></div>
           <div><dt>最近检查</dt><dd>{{ state.checked_at ? time(state.checked_at) : '尚未检查' }}</dd></div>
         </dl>
-        <p v-if="!state.install_available" class="field-hint">网页安装需要 Debian 软件包、systemd 升级服务和主机配置的可信签名密钥。</p>
+        <p v-if="!state.install_available" class="field-hint">网页安装需要 Debian 软件包、systemd 升级服务和可信发布公钥。</p>
         <p v-if="state.pending || queued" role="status"><StatusBadge tone="warning">安装请求处理中</StatusBadge></p>
         <p v-else-if="state.result" role="status">
           <StatusBadge :tone="state.result.outcome === 'installed' ? 'success' : 'error'">{{ resultLabels[state.result.outcome] }}</StatusBadge>

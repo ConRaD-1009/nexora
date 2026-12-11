@@ -11,7 +11,12 @@ from pathlib import Path
 
 PACKAGE = "nexora-workbench"
 UNIT = PACKAGE + ".service"
-KEYRING = "/etc/nexora-upgrade/trustedkeys.gpg"
+# 与 Rust 接收端保持一致。随包公钥生效后，不再回退到旧的手动配置。
+KEYRINGS = (
+    Path("/etc/nexora-upgrade/override.gpg"),
+    Path("/usr/share/nexora-workbench/release-keys.gpg"),
+    Path("/etc/nexora-upgrade/trustedkeys.gpg"),
+)
 STATE = Path("/var/lib/nexora-upgrade")
 OPEN_DIR = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*))?", re.ASCII)
@@ -71,17 +76,29 @@ def publish(outcome, version):
             os.unlink(file)
 
 
+def trusted_keyring():
+    """选择当前信任根。高优先级文件无效时拒绝，不改用旧公钥。"""
+    for path in KEYRINGS:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        parent = path.parent.lstat()
+        if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0 or parent.st_mode & 0o022
+                or not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022):
+            raise Rejected("keyring must be controlled by root")
+        return path
+    raise Rejected("no trusted release keyring")
+
+
 def install(inbox, directory):
     deb = directory / "package.deb"
     signature = directory / "package.sig"
     copy_regular(inbox, "package.deb", deb, 128 * 1024 * 1024)
     copy_regular(inbox, "package.sig", signature, 4096)
-    parent = os.stat(Path(KEYRING).parent, follow_symlinks=False)
-    info = os.stat(KEYRING, follow_symlinks=False)
-    if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0 or parent.st_mode & 0o022
-            or not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022):
-        raise Rejected("keyring must be controlled by root")
-    if run("/usr/bin/sqv", "--keyring", KEYRING, "--signature-file",
+    # 仅在通过当前公钥验签后的 dpkg 安装阶段，才替换随包公钥。
+    keyring = trusted_keyring()
+    if run("/usr/bin/sqv", "--keyring", str(keyring), "--signature-file",
            str(signature), str(deb)).returncode:
         raise Rejected("signature verification failed")
 

@@ -7,9 +7,18 @@
 1. 下载软件包并验证发布者签名，然后在主机执行 `sudo apt install ./nexora-workbench_<版本>_amd64.deb`。软件包不会自动启动 Nexora。
 2. 在 `/etc/nexora-workbench/nexora.env` 设置访问 Origin。MySQL 8.0 用户在第一次启动前设置 `NEXORA_DATABASE_URL`；未设置时用 SQLite。参见[部署配置](deployment.md)和[存储说明](storage.md)。
 3. 执行 `sudo systemctl enable --now nexora-workbench.service`，按[首次设置](accounts.md)创建管理员。首装码在 `/var/lib/nexora-workbench/setup-code`。
-4. 网页安装需要管理员从受信任渠道独立获取发布者公钥，再安装二进制 OpenPGP 公钥环。确认密钥指纹后，可用 `gpg --dearmor < publisher.asc > trustedkeys.gpg` 生成公钥环。不要从待安装的同一份发布附件临时取得信任。仓库令牌不能代替发布者签名。
+4. 安装包内置发布公钥时，安装后即可用于后续网页升级，不必再手工导入同一份公钥。首次安装仍应从可信渠道独立获取发布者公钥、核对指纹并验签，不能用待安装包提供的公钥给它自己验签。
+
+升级服务按以下顺序选择一份公钥环，不把它们合并。首次找到的文件若无效，会拒绝升级，不会改用下一份。
+
+1. `/etc/nexora-upgrade/override.gpg` 是主机管理员显式指定的公钥环。使用此文件时，主机管理员负责轮换信任。
+2. `/usr/share/nexora-workbench/release-keys.gpg` 是**当前已安装包**随附的公钥环，随已通过验签的升级包更新。
+3. `/etc/nexora-upgrade/trustedkeys.gpg` 兼容尚未内置公钥的安装。升级到内置公钥的包后，该兼容文件仍保存，但不再参与验签。
+
+如果现有实例尚未配置公钥，从可信渠道取得并核对文件后，把公钥转换成二进制公钥环供旧包使用。如希望主机始终保留自己的信任设置，将下方安装目标改为 `override.gpg`。
 
 ```sh
+gpg --dearmor < publisher.asc > trustedkeys.gpg
 sudo install -d -o root -g root -m 0755 /etc/nexora-upgrade
 sudo install -o root -g root -m 0644 trustedkeys.gpg /etc/nexora-upgrade/trustedkeys.gpg
 systemctl is-active nexora-upgrade.path
@@ -23,13 +32,35 @@ systemctl is-active nexora-upgrade.path
 
 「检查更新」检查近期稳定发布并显示找到的最高可安装版本。点击「安装此版本」并确认即可提交安装。可选「定时检查」，间隔为 1–168 小时，再选择是否在找到更新时自动安装。两项默认关闭。自动检查不要求保持浏览器打开。
 
-发布标签使用 `v主.次.修`，附件包含对应版本的 `nexora-workbench_<主.次.修>-<打包修订>_amd64.deb` 和同名追加 `.asc` 的分离签名文件。预发布与草稿不参与检查。不接受源码 ZIP、任意 Debian 包或缺少受信任签名的包。构建发布件
+发布标签使用 `v主.次.修`，附件包含对应版本的 `nexora-workbench_<主.次.修>-<打包修订>_amd64.deb` 和同名追加 `.asc` 的分离签名文件。预发布与草稿不参与检查。上传发布时同时上传安装包和签名。
+
+## 发布签名与密钥轮换
+
+在自己的发布机上运行，使用真实发布者身份并设置口令。密钥库放在仓库外，Git 只提交导出的公钥。
 
 ```sh
-NEXORA_DEB_REVISION=1 NEXORA_SIGNING_KEY=发布密钥指纹 ./packaging/debian/build.sh
+install -d -m 0700 "$HOME/.local/share/nexora-signing"
+export GNUPGHOME="$HOME/.local/share/nexora-signing"
+gpg --quick-generate-key 'Nexora Release <release@example.com>' ed25519 sign 2y
+gpg --list-secret-keys --fingerprint
+
+# 把下方占位值替换成上一条命令显示的完整指纹。
+FINGERPRINT=替换为完整指纹
+gpg --armor --export "$FINGERPRINT" > packaging/debian/keys/nexora-release.asc
+export GPG_TTY="$(tty)"
+NEXORA_DEB_REVISION=1 NEXORA_SIGNING_KEY="$FINGERPRINT" ./packaging/debian/build.sh
 ```
 
-构建者将生成的 `.deb` 与 `.deb.asc` 上传至 GitHub 或 Gitea 的发布。程序版本来自 `Cargo.toml`，同一程序版本若只调整打包内容，可以增加打包修订。密钥私钥不要放进仓库。若未配置签名密钥，构建仍可生成 Debian 包，但不能作为网页升级的可信发布件。
+`NEXORA_SIGNING_KEY` 指定给本次安装包签名的本地私钥，`packaging/debian/keys/nexora-release.asc` 指定安装后用于验证后续包的公开证书，两者可不同。私有发行构建可用 `NEXORA_RELEASE_PUBLIC_KEY` 指定另一份 ASCII 公钥文件。签名构建须同时提供内置公钥；无签名时仍可生成普通安装包，但不能用于网页升级。包版本来自 `Cargo.toml` 和 `NEXORA_DEB_REVISION`，每次可安装的发布都需提高版本。
+
+### 从旧密钥换到新密钥
+
+1. 生成新密钥，用新指纹导出的公钥替换项目中的 `nexora-release.asc`。
+2. 构建版本更高的**过渡包**，但 `NEXORA_SIGNING_KEY` 仍填写旧指纹。发布此包和对应签名。实例先用当前的旧公钥验证整个包；验证通过并安装后，才改用包内的新公钥。未签名的候选包或签名不受信任的包不能改变信任。
+3. 实例完成过渡升级后，后续包内仍保留新公钥，用新指纹签名即可。若需给未及时安装过渡包的实例留出窗口，可以同时设置 `NEXORA_SIGNING_KEY=旧指纹` 和 `NEXORA_SECONDARY_SIGNING_KEY=新指纹`，把两个签名写入**同一个** `.deb.asc`；任一当前受信任的签名通过即可升级。
+4. 停用旧签名后，仍只信任旧密钥的实例不能直接跳到仅由新密钥签名的版本。应先上传保留的过渡包及其签名，再升级到当前版本。使用主机覆盖公钥环的实例由管理员手工更新信任，不随包替换。
+
+若旧私钥遗失或疑似泄露，不能依赖它为新公钥建立信任，应通过独立可信渠道向实例管理员交付新公钥。
 
 ## 上传安装包
 
