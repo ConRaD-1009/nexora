@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, ref } from 'vue'
 import { api } from './api'
 import ActionMenu from './ui/ActionMenu.vue'
 import ConfirmDialog, { type Confirmation } from './ui/ConfirmDialog.vue'
@@ -29,6 +29,7 @@ const editing = ref<'rename' | 'move'>()
 const inputName = ref('')
 const inputParent = ref<string | null>(null)
 const editError = ref('')
+defineEmits<{ settings: [] }>()
 const confirmation = ref<(Confirmation & { job: () => Promise<void> }) | null>(null)
 const fileInput = ref<HTMLInputElement>()
 const restoredInput = ref<HTMLInputElement>()
@@ -212,19 +213,7 @@ function confirmAction() {
   confirmation.value = null
   if (job) void run(job)
 }
-async function setDistribution(enabled: boolean) {
-  await api('files/settings', 'POST', { public_enabled:enabled })
-  shareLink.value = ''
-  await load()
-  message.value = enabled ? '公开分发已开启。仅主动发布的文件可公开下载。' : '公开分发已关闭。现有公开链接暂不可用。'
-}
-function toggleDistribution() {
-  if (!listing.value?.public_enabled) return void run(() => setDistribution(true))
-  confirmation.value = {
-    title:'关闭公开分发？', detail:'所有公开链接暂不可用。各文件的发布记录会保留。',
-    action:'关闭公开分发', job:() => setDistribution(false),
-  }
-}
+
 async function copy(entry: Entry) {
   shareLink.value = new URL('/share/files/' + entry.id, location.origin).href
   try {
@@ -238,14 +227,13 @@ async function copy(entry: Entry) {
   }
 }
 
-onMounted(() => void run(() => load()))
 function startCapacityPolling() {
   capacityPoll = window.setInterval(async () => {
     if (!listing.value || (!processing.value && document.hidden)) return
     try { capacity.value = await api<Capacity>('files/capacity') } catch { /* A later successful refresh replaces cached capacity. */ }
   }, 3500)
 }
-onActivated(startCapacityPolling)
+onActivated(() => { void run(() => load()); startCapacityPolling() })
 onDeactivated(() => window.clearInterval(capacityPoll))
 onBeforeUnmount(() => window.clearInterval(capacityPoll))
 </script>
@@ -294,7 +282,7 @@ onBeforeUnmount(() => window.clearInterval(capacityPoll))
                   <span>单文件上限 {{ displaySize(capacity.limit) }}</span>
                 </div>
               </div>
-              <button type="button" :disabled="busy" @click="toggleDistribution">{{ listing.public_enabled ? '关闭公开分发' : '开启公开分发' }}</button>
+              <button type="button" :disabled="busy" @click="$emit('settings')">打开应用设置</button>
             </div>
             <progress :value="capacity.used" :max="capacity.quota" aria-label="文件库已用容量" />
             <label v-if="shareLink">公开链接<input ref="restoredInput" :value="shareLink" readonly @focus="($event.target as HTMLInputElement).select()" /></label>

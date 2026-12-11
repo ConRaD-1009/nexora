@@ -1,0 +1,11 @@
+[Unit]
+Description=Verify and install a Nexora Workbench update
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/lib/nexora-workbench/install-update.py
+StateDirectory=nexora-upgrade
+StateDirectoryMode=0755
+UMask=0077
+PrivateTmp=yes
+TimeoutStartSec=30min

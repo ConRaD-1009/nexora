@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+
+case "$1" in
+    configure)
+        systemd-sysusers /usr/lib/sysusers.d/nexora-workbench.conf
+        if [ -L /var/lib/nexora-workbench ]; then
+            echo "Nexora cannot use a symlink as its state directory" >&2
+            exit 1
+        fi
+        install -d -m 0700 -o nexora-workbench -g nexora-workbench /var/lib/nexora-workbench
+        deb-systemd-helper enable nexora-upgrade.path
+        if [ -d /run/systemd/system ]; then
+            systemctl --system daemon-reload
+            deb-systemd-invoke start nexora-upgrade.path
+        fi
+        # Do not start on install. The administrator must select the backend
+        # and issuer before the first start, when the issuer becomes persistent.
+        ;;
+esac
+exit 0

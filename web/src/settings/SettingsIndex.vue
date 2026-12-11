@@ -1,0 +1,24 @@
+<script setup lang="ts">
+import PageHeader from '../ui/PageHeader.vue'
+import UiIcon from '../ui/UiIcon.vue'
+
+defineProps<{ descriptors: { title: string; entries: { key:string; label:string; detail:string }[] }[] }>()
+defineEmits<{ navigate: [key:string] }>()
+</script>
+
+<template>
+  <PageHeader title="设置" description="管理 Nexora 系统选项和各应用的权限。" />
+  <div class="stack">
+    <section v-for="group in descriptors" :key="group.title" class="panel settings-group">
+      <h2>{{ group.title }}</h2>
+      <ul class="settings-links">
+        <li v-for="entry in group.entries" :key="entry.key">
+          <button type="button" @click="$emit('navigate', entry.key)">
+            <span><strong>{{ entry.label }}</strong><small>{{ entry.detail }}</small></span>
+            <UiIcon name="arrow" />
+          </button>
+        </li>
+      </ul>
+    </section>
+  </div>
+</template>

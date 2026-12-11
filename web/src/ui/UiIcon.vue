@@ -8,6 +8,8 @@ const paths: Record<string, string> = {
   moon: 'M20.5 15.3A9 9 0 0 1 8.7 3.5 9 9 0 1 0 20.5 15.3z',
   display: 'M4 5h16a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zm8 12v4m-4 0h8',
   user: 'M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2m12-14a4 4 0 1 1-8 0 4 4 0 0 1 8 0z',
+  logs: 'M5 4h14v16H5zM9 8h6m-6 4h6m-6 4h4',
+  refresh: 'M20 7v5h-5m-11 5v-5h5m10.5-.5A7.5 7.5 0 0 0 6 7m-1.5 5.5A7.5 7.5 0 0 0 18 17',
   file: 'M6 3h8l4 4v14H6zM14 3v5h4M9 13h6m-6 4h6',
   more: 'M5 12h.01m6.99 0h.01m6.99 0h.01',
   upload: 'M12 15V4m-5 5 5-5 5 5M4 15v5h16v-5',

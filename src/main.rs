@@ -4,7 +4,9 @@ mod db;
 mod notifications;
 mod operations;
 mod secrets;
+mod settings;
 mod tools;
+mod upgrade;
 
 use std::{env, error::Error, io, net::SocketAddr, path::PathBuf};
 
@@ -13,6 +15,7 @@ use axum::{
     Json, Router,
     extract::State,
     http::StatusCode,
+    response::Redirect,
     routing::{get, get_service},
 };
 use serde::Serialize;
@@ -56,10 +59,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
     instance_lock.try_lock().map_err(io::Error::other)?;
     let (database, mysql_lease) = db::Pool::open(&data_dir).await?;
 
-    let origin = env::var("NEXORA_ORIGIN").unwrap_or_else(|_| {
-        url::Url::parse(&format!("http://localhost:{}", listen.port()))
-            .map_or_else(|_| String::new(), |u| u.origin().ascii_serialization())
-    });
+    let origin = match env::var("NEXORA_ORIGIN") {
+        Ok(origin) => origin,
+        Err(env::VarError::NotPresent) => tools::authdock::keys::Keys::stored_issuer(&database)
+            .await?
+            .unwrap_or(format!(
+                "http://localhost:{}",
+                listener.local_addr()?.port()
+            )),
+        Err(error) => return Err(error.into()),
+    };
     let parsed = url::Url::parse(&origin)?;
     if parsed.origin().ascii_serialization() != origin
         || parsed.domain().is_none()
@@ -75,11 +84,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let objects = data_dir.join("objects");
     tokio::fs::create_dir_all(&objects).await?;
-    if !data_dir.join("instance.key").try_exists()? && db::query_scalar::<bool>("SELECT EXISTS(SELECT 1 FROM notification_channels) OR EXISTS(SELECT 1 FROM users WHERE totp IS NOT NULL) OR EXISTS(SELECT 1 FROM authdock_signing)").fetch_one(&database).await? {
+    if !data_dir.join("instance.key").try_exists()? && db::query_scalar::<bool>("SELECT EXISTS(SELECT 1 FROM notification_channels) OR EXISTS(SELECT 1 FROM users WHERE totp IS NOT NULL) OR EXISTS(SELECT 1 FROM authdock_signing) OR EXISTS(SELECT 1 FROM upgrade_settings WHERE credential IS NOT NULL OR gitea_base IS NOT NULL)").fetch_one(&database).await? {
         return Err(io::Error::other("Missing instance.key for encrypted data").into());
     }
     let key = load_key(&data_dir)?;
     let authdock = tools::authdock::keys::Keys::load(&database, &key, &origin).await?;
+    let gitea_base = upgrade::configure_gitea(&database, &key).await?;
     let state = api::App {
         db: database.clone(),
         origin,
@@ -90,6 +100,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         objects,
         setup_file: data_dir.join("setup-code"),
         file_lock: Default::default(),
+        upgrade_lock: Default::default(),
+        gitea_base,
         pending_upload: Default::default(),
         key: key.into(),
         authdock: authdock.into(),
@@ -105,6 +117,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .timeout(std::time::Duration::from_secs(12))
         .build()?;
     let worker = tokio::spawn(notifications::worker(state.clone(), client));
+    let upgrade_worker = tokio::spawn(upgrade::worker(state.clone()));
     let file_lock = state.file_lock.clone();
     operations::log(
         &state,
@@ -119,7 +132,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .nest("/api/account", account::routes())
         .nest(
             "/api/system",
-            notifications::routes().merge(operations::routes()),
+            notifications::routes()
+                .merge(operations::routes())
+                .merge(settings::routes())
+                .merge(upgrade::routes()),
         )
         .merge(tools::filedock::routes())
         .merge(tools::authdock::routes())
@@ -176,7 +192,24 @@ async fn main() -> Result<(), Box<dyn Error>> {
             "/settings/audit",
             get_service(ServeFile::new(index.clone())),
         )
-        .route("/settings/logs", get_service(ServeFile::new(index.clone())))
+        .route("/settings", get_service(ServeFile::new(index.clone())))
+        .route(
+            "/settings/apps/filedock",
+            get_service(ServeFile::new(index.clone())),
+        )
+        .route(
+            "/settings/apps/authdock",
+            get_service(ServeFile::new(index.clone())),
+        )
+        .route(
+            "/settings/upgrade",
+            get_service(ServeFile::new(index.clone())),
+        )
+        .route("/logs", get_service(ServeFile::new(index.clone())))
+        .route(
+            "/settings/logs",
+            get(|| async { Redirect::permanent("/logs") }),
+        )
         .route(
             "/settings/backup",
             get_service(ServeFile::new(index.clone())),
@@ -218,6 +251,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }
         })
         .await?;
+    upgrade_worker.abort();
+    let _ = upgrade_worker.await;
     worker.abort();
     let _ = worker.await;
     let _pending_file_commit = file_lock.lock().await;

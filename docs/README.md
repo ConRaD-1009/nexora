@@ -13,6 +13,8 @@
 - [FileDock 文件管理与公开分发](filedock.md)
 - [AuthDock 应用登录与 OIDC 接入](authdock.md)
 - [系统通知与投递设置](notifications.md)
+- [系统日志](logs.md)
+- [Debian 部署与软件升级](upgrade.md)
 
 ## 版本范围
 

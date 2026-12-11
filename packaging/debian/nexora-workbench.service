@@ -1,0 +1,33 @@
+[Unit]
+Description=Nexora Workbench
+After=network.target
+
+[Service]
+Type=exec
+User=nexora-workbench
+Group=nexora-workbench
+WorkingDirectory=/var/lib/nexora-workbench
+StateDirectory=nexora-workbench
+StateDirectoryMode=0700
+Environment=NEXORA_DATA_DIR=/var/lib/nexora-workbench
+Environment=NEXORA_WEB_DIR=/usr/share/nexora-workbench/web
+EnvironmentFile=/etc/nexora-workbench/nexora.env
+ExecStart=/usr/lib/nexora-workbench/nexora
+UMask=0077
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=330s
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

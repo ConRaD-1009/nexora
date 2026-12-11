@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+
+case "$1" in
+    remove|deconfigure|upgrade)
+        unit=nexora-workbench.service
+        if [ -d /run/systemd/system ]; then
+            deb-systemd-invoke stop "$unit"
+            if systemctl --system is-active --quiet "$unit"; then
+                echo "Stop $unit before removing or replacing Nexora" >&2
+                exit 1
+            fi
+        fi
+        if [ "$1" = remove ]; then
+            if [ -d /run/systemd/system ]; then
+                deb-systemd-invoke stop nexora-upgrade.path
+            fi
+            deb-systemd-helper disable nexora-upgrade.path
+            systemctl --root=/ disable "$unit" >/dev/null
+        fi
+        ;;
+esac
+exit 0

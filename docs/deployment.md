@@ -40,10 +40,11 @@ cargo run --locked
 | 环境变量 | 默认值 | 用途 |
 | --- | --- | --- |
 | `NEXORA_LISTEN_ADDR` | `127.0.0.1:3000` | HTTP 监听地址 |
-| `NEXORA_ORIGIN` | `http://localhost:3000`（默认取监听端口） | 浏览器访问的规范 Origin，不带末尾斜杠。生产环境使用固定的 HTTPS 域名 |
+| `NEXORA_ORIGIN` | 已保存的 Issuer；首次启动时默认使用 `http://localhost` 和监听端口 | 浏览器访问的规范 Origin，不带末尾斜杠。首次生产启动前设置固定的 HTTPS 域名 |
 | `NEXORA_DATA_DIR` | `build/data` | 本地数据目录，存放文件内容和实例密钥。使用 SQLite 时也存放数据库 |
 | `NEXORA_DATABASE_URL` | 不设置时使用 SQLite | 可选的 [MySQL 连接 URL](storage.md)，必须指定数据库名 |
 | `NEXORA_WEB_DIR` | `build/web/dist` | 已构建的控制台静态文件 |
+| `NEXORA_UPDATE_GITEA_BASE` | 已保存的 Gitea 地址；初次未配置时不可用 | 主机首次授权受信任的 Gitea HTTPS 地址，后续可省略；显式设为空值可撤销 |
 
 启动时，服务检查工作台产物并应用所选数据库的迁移。工作台产物缺失、端口不可用、数据目录不可写或数据库迁移失败时，进程以错误退出。相对路径以启动时的工作目录为准。
 
@@ -52,5 +53,10 @@ cargo run --locked
 ## 生产环境
 
 - 保持管理端监听回环地址，通过 HTTPS 反向代理提供访问，并在第一次启动前将 `NEXORA_ORIGIN` 设为固定的外部访问地址。AuthDock 对 Origin 的约束见[接入文档](authdock.md)。
+- 数据库连接串、监听地址和本地路径仍是主机部署配置。反向代理的 HTTPS 私钥、实例主密钥与升级签名信任公钥也不存入应用数据库。
 - 数据目录应只允许服务用户访问。单个数据目录只允许运行一个 Nexora 实例。
 - 备份应同时保留数据库、本地文件和实例密钥。SQLite 与 MySQL 的文件清单见[存储与备份](storage.md)。
+
+## Debian 安装包
+
+在 Debian 13 amd64 上也可以使用发行安装包和 systemd 服务。参见 [Debian 部署与软件升级](upgrade.md)。

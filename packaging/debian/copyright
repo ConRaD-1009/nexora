@@ -1,0 +1,10 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: Nexora
+Source: https://github.com/ConRaD-1009/nexora
+
+Files: *
+Copyright: Nexora contributors
+License: GPL-3
+ This program is distributed under version 3 of the GNU General Public
+ License, without an option to use later versions.
+ On Debian systems, the full license is in /usr/share/common-licenses/GPL-3.

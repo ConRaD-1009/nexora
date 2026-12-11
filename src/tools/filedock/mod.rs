@@ -21,8 +21,49 @@ use std::{
 use tokio::io::AsyncWriteExt;
 use tokio_util::io::ReaderStream;
 
-const LIMIT: i64 = 128 * 1024 * 1024;
-const QUOTA: i64 = 512 * 1024 * 1024;
+const MIB: i64 = 1024 * 1024;
+pub const LIMIT_MIB: i64 = 128;
+const LIMIT: i64 = LIMIT_MIB * MIB;
+pub const MAX_QUOTA_MIB: i64 = 1_048_576;
+
+pub struct Storage {
+    pub used: i64,
+    pub quota_mib: i64,
+    pub public_enabled: bool,
+}
+
+pub async fn storage<'e>(exec: impl Into<db::Executor<'e>>) -> Result<Storage> {
+    let (used, quota_mib, public_enabled) = db::query_as(
+        "SELECT (SELECT CAST(COALESCE(SUM(bytes),0) AS SIGNED) FROM files),
+        quota_mib,public_enabled FROM file_settings WHERE id=1",
+    )
+    .fetch_one(exec)
+    .await?;
+    Ok(Storage {
+        used,
+        quota_mib,
+        public_enabled,
+    })
+}
+
+pub async fn update_storage(
+    tx: &mut db::Transaction,
+    quota_mib: i64,
+    public_enabled: bool,
+) -> Result<()> {
+    if !(1..=MAX_QUOTA_MIB).contains(&quota_mib) {
+        return Err(bad("文件库配额须为 1 至 1048576 MiB"));
+    }
+    if storage(&mut *tx).await?.used > quota_mib * MIB {
+        return Err(Error(StatusCode::CONFLICT, "配额不能低于文件库已用空间"));
+    }
+    db::query("UPDATE file_settings SET quota_mib=?,public_enabled=? WHERE id=1")
+        .bind(quota_mib)
+        .bind(public_enabled)
+        .execute(tx)
+        .await?;
+    Ok(())
+}
 
 pub fn routes() -> Router<App> {
     Router::new()
@@ -153,13 +194,11 @@ struct Capacity {
 }
 async fn capacity(a: &App) -> Result<Capacity> {
     let pending = a.pending_upload.load(Ordering::Relaxed);
-    let used: i64 = db::query_scalar("SELECT CAST(COALESCE(SUM(bytes),0) AS SIGNED) FROM files")
-        .fetch_one(&a.db)
-        .await?;
+    let storage = storage(&a.db).await?;
     Ok(Capacity {
-        used,
+        used: storage.used,
         pending,
-        quota: QUOTA,
+        quota: storage.quota_mib * MIB,
         limit: LIMIT,
     })
 }
@@ -207,10 +246,8 @@ async fn upload(
     filename(&q.name)?;
     let guard = a.file_lock.clone().lock_owned().await;
     parent(&a, q.parent.as_deref()).await?;
-    let used: i64 = db::query_scalar("SELECT CAST(COALESCE(SUM(bytes),0) AS SIGNED) FROM files")
-        .fetch_one(&a.db)
-        .await?;
-    let allowance = LIMIT.min(QUOTA - used);
+    let storage = storage(&a.db).await?;
+    let allowance = LIMIT.min(storage.quota_mib * MIB - storage.used);
     let id = token();
     let content_length = h
         .get(header::CONTENT_LENGTH)

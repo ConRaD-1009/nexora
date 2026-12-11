@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch for a Nexora Workbench upgrade
+
+[Path]
+PathExists=/var/lib/nexora-workbench/upgrade-inbox/request
+Unit=nexora-upgrade.service
+
+[Install]
+WantedBy=multi-user.target

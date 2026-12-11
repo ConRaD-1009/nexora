@@ -41,6 +41,11 @@ struct AuditFilters {
 struct LogFilters {
     level: Option<String>,
     component: Option<String>,
+    q: Option<String>,
+    since: Option<i64>,
+    before_at: Option<i64>,
+    before_id: Option<i64>,
+    limit: Option<i64>,
 }
 #[derive(Serialize, sqlx::FromRow)]
 struct Audit {
@@ -114,25 +119,49 @@ async fn log_list(
     Query(q): Query<LogFilters>,
 ) -> Result<Json<Vec<Log>>> {
     admin(&a, &h).await?;
+    let term =
+        q.q.as_deref()
+            .map(str::trim)
+            .filter(|term| !term.is_empty());
+    let limit = q.limit.unwrap_or(50);
     if !matches!(
         q.level.as_deref(),
         None | Some("info" | "warning" | "error")
     ) || !matches!(
         q.component.as_deref(),
         None | Some("service" | "notifications")
-    ) {
+    ) || term
+        .is_some_and(|term| term.chars().count() > 120 || term.chars().any(char::is_control))
+        || q.since.is_some_and(|at| at < 0)
+        || !matches!(
+            (q.before_at, q.before_id),
+            (None, None) | (Some(0..), Some(1..))
+        )
+        || !(1..=100).contains(&limit)
+    {
         return Err(bad("无效的日志筛选条件"));
     }
     Ok(Json(
         db::query_as(
             "SELECT id,at,level,component,summary,detail,delivery_id FROM system_records
-         WHERE (? IS NULL OR level=?) AND (? IS NULL OR component=?)
-         ORDER BY id DESC LIMIT 50",
+             WHERE (? IS NULL OR level=?) AND (? IS NULL OR component=?)
+               AND at>=?
+               AND (at<? OR (at=? AND id<?))
+               AND (? IS NULL OR INSTR(LOWER(summary),LOWER(?))>0 OR INSTR(LOWER(detail),LOWER(?))>0)
+             ORDER BY at DESC,id DESC LIMIT ?",
         )
         .bind(&q.level)
         .bind(&q.level)
         .bind(&q.component)
         .bind(&q.component)
+        .bind(q.since.unwrap_or(0))
+        .bind(q.before_at.unwrap_or(i64::MAX))
+        .bind(q.before_at.unwrap_or(i64::MAX))
+        .bind(q.before_id.unwrap_or(i64::MAX))
+        .bind(term)
+        .bind(term)
+        .bind(term)
+        .bind(limit)
         .fetch_all(&a.db)
         .await?,
     ))
@@ -216,6 +245,22 @@ fn safe_route(method: &Method, path: &str) -> Option<(&'static str, String)> {
                 "retry",
             ],
         ) => ("重试通知", format!("投递 #{}", id.parse::<i64>().ok()?)),
+        (&Method::PUT, ["", "api", "system", "notifications", "preferences"]) => {
+            ("更新通知总开关", "系统通知".into())
+        }
+        (&Method::PUT, ["", "api", "system", "apps", "filedock"]) => {
+            ("保存应用设置", "FileDock".into())
+        }
+        (&Method::PUT, ["", "api", "system", "apps", "authdock"]) => {
+            ("保存应用设置", "AuthDock".into())
+        }
+        (&Method::PUT, ["", "api", "system", "upgrade"]) => ("保存升级设置", "软件升级".into()),
+        (&Method::POST, ["", "api", "system", "upgrade", "install"]) => {
+            ("提交仓库升级", "软件升级".into())
+        }
+        (&Method::POST, ["", "api", "system", "upgrade", "upload"]) => {
+            ("提交本地安装包升级", "软件升级".into())
+        }
         (&Method::POST, ["", "api", "account", "users"]) => ("邀请人员", "系统用户".into()),
         (&Method::POST, ["", "api", "files", "settings"]) => ("更新公开分发", "FileDock".into()),
         (&Method::POST, ["", "api", "files", "upload"]) => ("保存文件", "FileDock".into()),

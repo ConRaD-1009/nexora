@@ -23,6 +23,12 @@ pub struct Keys {
 }
 
 impl Keys {
+    pub async fn stored_issuer(db: &Pool) -> sqlx::Result<Option<String>> {
+        db::query_scalar("SELECT issuer FROM authdock_signing WHERE id=1")
+            .fetch_optional(db)
+            .await
+    }
+
     pub async fn load(db: &Pool, key: &Aes256Gcm, issuer: &str) -> io::Result<Self> {
         let row: Option<(String, String, String)> =
             db::query_as("SELECT issuer,private_key,subject_key FROM authdock_signing WHERE id=1")

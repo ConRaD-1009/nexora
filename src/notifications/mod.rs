@@ -1,3 +1,5 @@
+pub(crate) mod policy;
+
 use crate::db;
 use crate::{account::admin, api::*};
 use axum::{
@@ -13,6 +15,7 @@ use std::time::Duration;
 pub fn routes() -> Router<App> {
     Router::new()
         .route("/notifications", get(list))
+        .route("/notifications/preferences", put(preferences))
         .route("/notifications/{name}", put(save))
         .route("/notifications/{name}/test", post(test))
         .route("/notifications/deliveries/{id}/retry", post(retry))
@@ -40,8 +43,6 @@ enum Config {
 #[derive(Deserialize)]
 struct Settings {
     enabled: bool,
-    file_saved: bool,
-    auth_granted: Option<bool>,
     config: Option<Config>,
     clear: Option<bool>,
 }
@@ -152,7 +153,32 @@ async fn list(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>> {
     let deliveries: Vec<Delivery> = db::query_as(
         "SELECT id,channel,test,event,status,attempts,next_at,created_at,failure FROM deliveries ORDER BY id DESC LIMIT 40",
     ).fetch_all(&a.db).await?;
-    Ok(Json(json!({"channels":channels,"deliveries":deliveries})))
+    let enabled = policy::system_enabled(&a.db).await?;
+    Ok(Json(
+        json!({"channels":channels,"deliveries":deliveries,"enabled":enabled}),
+    ))
+}
+
+#[derive(Deserialize)]
+struct Preferences {
+    enabled: bool,
+}
+
+async fn preferences(
+    State(a): State<App>,
+    h: HeaderMap,
+    Json(q): Json<Preferences>,
+) -> Result<Json<Value>> {
+    same_origin(&a, &h)?;
+    admin(&a, &h).await?;
+    let mut tx = a.db.write().await?;
+    db::query("UPDATE notification_preferences SET enabled=? WHERE id=1")
+        .bind(q.enabled)
+        .execute(&mut tx)
+        .await?;
+    policy::cancel_pending(&mut tx).await?;
+    tx.commit().await?;
+    Ok(done())
 }
 async fn save(
     State(a): State<App>,
@@ -180,30 +206,40 @@ async fn save(
             &name,
             &serde_json::to_vec(&config).map_err(|_| internal())?,
         )?;
-        let updated = db::query("UPDATE notification_channels SET enabled=?,file_saved=?,config=?,auth_granted=COALESCE(?,auth_granted) WHERE name=?")
-            .bind(q.enabled).bind(q.file_saved).bind(&sealed).bind(q.auth_granted).bind(&name).execute(&mut tx).await?;
-        if updated.rows_affected()==0 {
-            db::query("INSERT INTO notification_channels(name,enabled,file_saved,config,auth_granted) VALUES (?,?,?,?,?)")
-                .bind(&name).bind(q.enabled).bind(q.file_saved).bind(sealed).bind(q.auth_granted.unwrap_or_default()).execute(&mut tx).await?;
-        }
-    } else if db::query("UPDATE notification_channels SET enabled=?,file_saved=?,auth_granted=COALESCE(?,auth_granted) WHERE name=?")
-        .bind(q.enabled)
-        .bind(q.file_saved)
-        .bind(q.auth_granted)
+        if db::query_scalar::<bool>(
+            "SELECT EXISTS(SELECT 1 FROM notification_channels WHERE name=?)",
+        )
         .bind(&name)
-        .execute(&mut tx)
+        .fetch_one(&mut tx)
         .await?
-        .rows_affected()
-        != 1
-    {
-        return Err(bad("请先输入通道配置"));
-    }
-    if cleared || !q.enabled {
-        db::query("UPDATE deliveries SET status='cancelled' WHERE channel=? AND status='pending'")
+        {
+            db::query("UPDATE notification_channels SET enabled=?,config=? WHERE name=?")
+                .bind(q.enabled)
+                .bind(sealed)
+                .bind(&name)
+                .execute(&mut tx)
+                .await?;
+        } else {
+            db::query("INSERT INTO notification_channels(name,enabled,file_saved,config,auth_granted) VALUES (?,?,0,?,0)")
+                .bind(&name).bind(q.enabled).bind(sealed).execute(&mut tx).await?;
+        }
+    } else {
+        if !db::query_scalar::<bool>(
+            "SELECT EXISTS(SELECT 1 FROM notification_channels WHERE name=?)",
+        )
+        .bind(&name)
+        .fetch_one(&mut tx)
+        .await?
+        {
+            return Err(bad("请先输入通道配置"));
+        }
+        db::query("UPDATE notification_channels SET enabled=? WHERE name=?")
+            .bind(q.enabled)
             .bind(&name)
             .execute(&mut tx)
             .await?;
     }
+    policy::cancel_pending(&mut tx).await?;
     tx.commit().await?;
     Ok(done())
 }
@@ -212,7 +248,7 @@ async fn test(State(a): State<App>, h: HeaderMap, Path(name): Path<String>) -> R
     admin(&a, &h).await?;
     channel(&name)?;
     let stamp = db::now();
-    let inserted = db::query("INSERT INTO deliveries(channel,operation,test,event,next_at,created_at) SELECT name,?,1,'test',?,? FROM notification_channels WHERE name=? AND enabled=1 AND NOT EXISTS(SELECT 1 FROM deliveries WHERE channel=? AND test=1 AND status='pending')")
+    let inserted = db::query("INSERT INTO deliveries(channel,operation,test,event,next_at,created_at) SELECT name,?,1,'test',?,? FROM notification_channels WHERE name=? AND enabled=1 AND EXISTS(SELECT 1 FROM notification_preferences WHERE id=1 AND enabled=1) AND NOT EXISTS(SELECT 1 FROM deliveries WHERE channel=? AND test=1 AND status='pending')")
         .bind(token()).bind(stamp).bind(stamp).bind(&name).bind(&name).execute(&a.db).await?;
     if inserted.rows_affected() != 1 {
         return Err(bad("请先配置并启用通道，或等待该通道已有测试完成"));
@@ -222,20 +258,28 @@ async fn test(State(a): State<App>, h: HeaderMap, Path(name): Path<String>) -> R
 async fn retry(State(a): State<App>, h: HeaderMap, Path(id): Path<i64>) -> Result<Json<Value>> {
     same_origin(&a, &h)?;
     admin(&a, &h).await?;
-    if db::query("UPDATE deliveries SET status='pending',attempts=0,next_at=?,failure=NULL WHERE id=? AND status='failed' AND channel IN (SELECT name FROM notification_channels WHERE enabled=1)").bind(db::now()).bind(id).execute(&a.db).await?.rows_affected()!=1 {return Err(missing());}
+    let query = format!(
+        "UPDATE deliveries AS d SET status='pending',attempts=0,next_at=?,failure=NULL WHERE d.id=? AND d.status='failed' AND {}",
+        policy::CAN_DELIVER
+    );
+    if db::query(&query)
+        .bind(db::now())
+        .bind(id)
+        .execute(&a.db)
+        .await?
+        .rows_affected()
+        != 1
+    {
+        return Err(bad("此投递可能不再符合当前通知设置"));
+    }
     Ok(done())
 }
-pub enum Event {
-    FileSaved,
-    AuthGranted,
-}
+
+pub use policy::Event;
 
 pub async fn enqueue(tx: &mut db::Transaction, event: Event, operation: &str) {
-    let event = match event {
-        Event::FileSaved => "file_saved",
-        Event::AuthGranted => "auth_granted",
-    };
-    if db::query("INSERT INTO deliveries(channel,operation,event,next_at,created_at) SELECT c.name,?,?,?,? FROM notification_channels c WHERE c.enabled=1 AND CASE ? WHEN 'file_saved' THEN c.file_saved WHEN 'auth_granted' THEN c.auth_granted ELSE 0 END AND NOT EXISTS(SELECT 1 FROM deliveries d WHERE d.channel=c.name AND d.operation=?)")
+    let event = event.name();
+    if db::query("INSERT INTO deliveries(channel,operation,event,next_at,created_at) SELECT c.name,?,?,?,? FROM notification_channels c JOIN notification_preferences p ON p.id=1 JOIN notification_event_preferences e ON e.event=? WHERE p.enabled=1 AND e.app_allowed=1 AND e.event_enabled=1 AND c.enabled=1 AND CASE e.event WHEN 'file_saved' THEN c.file_saved WHEN 'auth_granted' THEN c.auth_granted ELSE 0 END=1 AND NOT EXISTS(SELECT 1 FROM deliveries d WHERE d.channel=c.name AND d.operation=?)")
         .bind(operation).bind(event).bind(db::now()).bind(db::now()).bind(event).bind(operation).execute(&mut *tx).await.is_err() {
         tracing::warn!(event, "Notification could not be queued");
     }
@@ -262,9 +306,14 @@ pub async fn worker(a: App, client: reqwest::Client) {
 type Candidate = (i64, String, i64, String, bool, String);
 
 async fn tick(a: &App, client: &reqwest::Client) -> Result<()> {
-    let candidate: Option<Candidate> = db::query_as(
-        "SELECT d.id,d.channel,d.attempts,c.config,d.test,d.event FROM deliveries d JOIN notification_channels c ON c.name=d.channel WHERE d.status='pending' AND d.next_at<=? AND c.enabled=1 ORDER BY d.next_at,d.id LIMIT 1",
-    ).bind(db::now()).fetch_optional(&a.db).await?;
+    let query = format!(
+        "SELECT d.id,d.channel,d.attempts,c.config,d.test,d.event FROM deliveries d JOIN notification_channels c ON c.name=d.channel WHERE d.status='pending' AND d.next_at<=? AND {} ORDER BY d.next_at,d.id LIMIT 1",
+        policy::CAN_DELIVER
+    );
+    let candidate: Option<Candidate> = db::query_as(&query)
+        .bind(db::now())
+        .fetch_optional(&a.db)
+        .await?;
     let Some((id, name, attempts, config, test, event)) = candidate else {
         return Ok(());
     };

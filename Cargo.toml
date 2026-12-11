@@ -10,7 +10,7 @@ publish = false
 axum = "0.8"
 serde = { version = "1", features = ["derive"] }
 sqlx = { version = "0.8.6", default-features = false, features = ["macros", "migrate", "runtime-tokio", "sqlite", "mysql", "tls-rustls-ring-native-roots"] }
-tokio = { version = "1", features = ["fs", "io-util", "sync", "time", "macros", "net", "rt-multi-thread", "signal"] }
+tokio = { version = "1", features = ["fs", "io-util", "sync", "time", "macros", "net", "rt-multi-thread", "signal", "process"] }
 tower-http = { version = "0.6", features = ["fs"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"

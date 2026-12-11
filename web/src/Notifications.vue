@@ -11,7 +11,7 @@ import TaskFeedback from './ui/TaskFeedback.vue'
 const names = ['bark', 'webhook', 'smtp'] as const
 type Name = typeof names[number]
 type SecretMode = 'keep' | 'replace' | 'clear'
-type Channel = { name:Name; enabled:boolean; file_saved:boolean; auth_granted:boolean }
+type Channel = { name:Name; enabled:boolean }
 type Delivery = {
   id:number; channel:Name; test:boolean; event:'file_saved' | 'auth_granted'
   status:'pending' | 'accepted' | 'failed' | 'cancelled'; attempts:number; created_at:number|null; failure:string|null
@@ -29,7 +29,7 @@ const failures: Record<string, string> = {
 const timerFormat = new Intl.DateTimeFormat('zh-CN', {dateStyle:'short', timeStyle:'short'})
 const selected = ref<Name>('bark')
 function blank() {
-  return { enabled:false, file_saved:false, auth_granted:false, mode:'keep' as SecretMode, url:'', token:'', device_key:'', host:'', port:465, username:'', password:'', from:'', to:'' }
+  return { enabled:false, mode:'keep' as SecretMode, url:'', token:'', device_key:'', host:'', port:465, username:'', password:'', from:'', to:'' }
 }
 type InputField = 'url' | 'device_key' | 'token' | 'host' | 'port' | 'username' | 'password' | 'from' | 'to'
 const fields = computed<{ key:InputField; label:string; help:string; hint?:string; type?:string }[]>(() => selected.value === 'smtp' ? [
@@ -58,12 +58,12 @@ const error = ref('')
 const message = ref('')
 const busy = ref(false)
 const loaded = ref(false)
+const systemEnabled = ref(false)
+const systemDraft = ref(false)
 const confirmation = ref<(Confirmation & { name:Name }) | null>(null)
 const channel = computed(() => channels.value.find(item => item.name === selected.value))
 const dirty = computed(() => form.value.mode !== 'keep' ||
-  form.value.enabled !== Boolean(channel.value?.enabled) ||
-  form.value.file_saved !== Boolean(channel.value?.file_saved) ||
-  form.value.auth_granted !== Boolean(channel.value?.auth_granted))
+  form.value.enabled !== Boolean(channel.value?.enabled))
 const pendingTest = computed(() => deliveries.value.some(item => item.channel === selected.value && item.test && item.status === 'pending'))
 const lastTest = computed(() => deliveries.value.find(item => item.channel === selected.value && item.test))
 const testSummary = computed(() => lastTest.value?.status === 'accepted'
@@ -75,7 +75,7 @@ function enterToggle(event: KeyboardEvent) {
 }
 function syncDraft(name: Name) {
   const saved = channels.value.find(c => c.name === name)
-  Object.assign(drafts[name], blank(), { enabled:!!saved?.enabled, file_saved:!!saved?.file_saved, auth_granted:!!saved?.auth_granted })
+  Object.assign(drafts[name], blank(), { enabled:!!saved?.enabled })
 }
 function choose(name: Name) {
   selected.value = name
@@ -126,8 +126,10 @@ function config(name: Name) {
 let loadTurn = 0
 async function load(initial = false) {
   const turn = ++loadTurn
-  const data = await api<{channels:Channel[]; deliveries:Delivery[]}>('system/notifications')
+  const data = await api<{channels:Channel[]; deliveries:Delivery[]; enabled:boolean}>('system/notifications')
   if (turn !== loadTurn) return
+  if (initial || systemDraft.value === systemEnabled.value) systemDraft.value = data.enabled
+  systemEnabled.value = data.enabled
   channels.value = data.channels
   deliveries.value = data.deliveries
   if (initial) { names.forEach(syncDraft); loaded.value = true }
@@ -144,7 +146,7 @@ async function run(job: () => Promise<void>) {
 async function save(name: Name, clear = false) {
   const value = drafts[name]
   await api('system/notifications/' + name, 'PUT', {
-    enabled:!clear && value.enabled, file_saved:!clear && value.file_saved, auth_granted:!clear && value.auth_granted,
+    enabled:!clear && value.enabled,
     clear, config:!clear && value.mode === 'replace' ? config(name) : undefined,
   })
   await load()
@@ -163,9 +165,19 @@ function confirmClear() {
   confirmation.value = null
   if (prompt) void run(() => save(prompt.name, true))
 }
+function saveSystem() {
+  if (systemDraft.value === systemEnabled.value) return
+  void run(async () => {
+    const next = systemDraft.value
+    await api('system/notifications/preferences', 'PUT', {enabled:next})
+    systemEnabled.value = next
+    message.value = next ? '系统通知已启用。' : '系统通知已暂停，待发送通知已取消。'
+    await load()
+  })
+}
 function test() {
   const name = selected.value
-  if (dirty.value || pendingTest.value || !active(name)) return
+  if (!systemEnabled.value || dirty.value || pendingTest.value || !active(name)) return
   void run(async () => {
     await api('system/notifications/' + name + '/test', 'POST')
     message.value = '测试通知已入队。'
@@ -173,7 +185,7 @@ function test() {
   })
 }
 function retry(item: Delivery) {
-  if (item.status !== 'failed' || !active(item.channel)) return
+  if (!systemEnabled.value || item.status !== 'failed' || !active(item.channel)) return
   void run(async () => {
     await api('system/notifications/deliveries/' + item.id + '/retry', 'POST')
     await load()
@@ -207,6 +219,17 @@ onUnmounted(() => window.clearInterval(refresh))
       <button v-if="!busy" type="button" @click="run(() => load(true))">重新获取通知设置</button>
     </section>
     <template v-else>
+      <section class="panel">
+        <h2>系统通知</h2>
+        <form @submit.prevent="saveSystem">
+          <SettingsRow label="允许系统发送通知" hint="关闭会取消待发送通知，不会清除通道配置。已开始发送的通知可能继续投递。">
+            <template #default="{ id, describedBy }">
+              <label class="check"><input :id="id" v-model="systemDraft" type="checkbox" :aria-describedby="describedBy" />{{ systemDraft ? '允许' : '暂停' }}</label>
+            </template>
+          </SettingsRow>
+          <div class="actions"><button type="submit" class="primary" :disabled="busy || systemDraft === systemEnabled">保存通知总开关</button></div>
+        </form>
+      </section>
       <div class="notification-tabs" role="tablist" aria-label="通知通道" @keydown="shiftTab">
         <button v-for="name in names" :id="'notification-tab-' + name" :key="name" type="button"
           role="tab" :aria-selected="name === selected" :aria-controls="'notification-panel-' + name"
@@ -250,19 +273,15 @@ onUnmounted(() => window.clearInterval(refresh))
               </template>
             </SettingsRow>
           </template>
-          <SettingsRow label="事件来源" help="选择哪些操作会触发此通道。可同时选择两项。">
-            <template #default="{ id }">
-              <label class="check"><input :id="id" v-model="form.file_saved" type="checkbox" @keydown.enter.prevent="enterToggle" aria-label="FileDock 文件保存成功" />FileDock 文件保存成功</label>
-              <label class="check"><input v-model="form.auth_granted" type="checkbox" @keydown.enter.prevent="enterToggle" />AuthDock 交互式授权成功</label>
-            </template>
-          </SettingsRow>
+          <p class="field-hint">发送哪些事件，请在对应的「应用设置」中选择。</p>
           <div class="notification-save">
             <div class="actions">
               <button type="submit" class="primary" :disabled="busy || !dirty">保存更改</button>
-              <button type="button" :disabled="busy || dirty || !channel?.enabled || pendingTest" @click="test">测试发送</button>
+              <button type="button" :disabled="busy || !systemEnabled || dirty || !channel?.enabled || pendingTest" @click="test">测试发送</button>
               <FieldHelp label="了解测试发送" text="使用已保存的设置发送一条测试通知。通道接受后，设备或邮箱仍可能延迟收到。" />
             </div>
-            <p v-if="dirty" class="field-hint">请先保存更改，再测试这组配置。</p>
+            <p v-if="!systemEnabled" class="field-hint">恢复系统通知后才能测试发送。</p>
+            <p v-else-if="dirty" class="field-hint">请先保存更改，再测试这组配置。</p>
             <p v-else-if="!channel?.enabled" class="field-hint">请先配置并启用此通道。</p>
             <p v-else-if="pendingTest" class="field-hint">已有测试通知待发送。</p>
             <p v-if="testSummary" class="field-hint" role="status">{{ testSummary }}</p>
@@ -284,7 +303,7 @@ onUnmounted(() => window.clearInterval(refresh))
             <span>{{ eventLabel(item) }}</span>
             <StatusBadge :tone="tones[item.status]">{{ statusLabels[item.status] }}</StatusBadge>
             <div class="delivery-actions actions">
-              <button v-if="item.status === 'failed' && active(item.channel)" type="button" :disabled="busy" @click="retry(item)">重试</button>
+              <button v-if="systemEnabled && item.status === 'failed' && active(item.channel)" type="button" :disabled="busy" @click="retry(item)">重试</button>
             </div>
             <details v-if="item.status === 'failed'" class="delivery-detail">
               <summary>查看失败原因</summary>

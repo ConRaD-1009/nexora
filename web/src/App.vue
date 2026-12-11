@@ -11,16 +11,20 @@ import GrantedApps from './authdock/GrantedApps.vue'
 import Notifications from './Notifications.vue'
 import RuntimePage from './operations/RuntimePage.vue'
 import OperationRecords from './operations/OperationRecords.vue'
+import SystemLogs from './operations/SystemLogs.vue'
 import AppShell from './ui/AppShell.vue'
 import type { NavGroup } from './ui/NavigationList.vue'
 import PageHeader from './ui/PageHeader.vue'
 import StatusBadge from './ui/StatusBadge.vue'
+import SettingsIndex from './settings/SettingsIndex.vue'
+import ApplicationSettings from './settings/ApplicationSettings.vue'
+import UpgradeSettings from './settings/UpgradeSettings.vue'
 import TaskFeedback from './ui/TaskFeedback.vue'
 import UiIcon from './ui/UiIcon.vue'
 
-const routes = { home:'/', files:'/tools/filedock', authdock:'/tools/authdock', notifications:'/settings/notifications', runtime:'/settings/runtime', audit:'/settings/audit', logs:'/settings/logs', backup:'/settings/backup', users:'/settings/users', account:'/account' } as const
+const routes = { settings:'/settings', upgrade:'/settings/upgrade', fileSettings:'/settings/apps/filedock', authSettings:'/settings/apps/authdock', home:'/', files:'/tools/filedock', authdock:'/tools/authdock', notifications:'/settings/notifications', runtime:'/settings/runtime', audit:'/settings/audit', logs:'/logs', backup:'/settings/backup', users:'/settings/users', account:'/account' } as const
 type Page = keyof typeof routes
-const labels = { home:'工作台', files:'FileDock 文件库', authdock:'AuthDock 应用接入', notifications:'通知', runtime:'运行状态', audit:'审计', logs:'系统日志', backup:'备份与恢复', users:'用户', account:'个人账户' }
+const labels = { settings:'设置', upgrade:'软件升级', fileSettings:'FileDock 设置', authSettings:'AuthDock 设置', home:'工作台', files:'FileDock 文件库', authdock:'AuthDock 应用接入', notifications:'通知', runtime:'运行状态', audit:'审计', logs:'系统日志', backup:'备份与恢复', users:'用户', account:'个人账户' }
 function routePage(): Page {
   return (Object.keys(routes) as Page[]).find(key => routes[key] === location.pathname) ?? 'home'
 }
@@ -35,15 +39,31 @@ const busy = ref(false)
 const error = ref('')
 const notice = ref('')
 const admin = computed(() => current.value?.role === 'admin')
+const systems = [
+  { key:'notifications', label:labels.notifications, detail:'通知总开关、通道和投递记录' },
+  { key:'upgrade', label:labels.upgrade, detail:'仓库发布、自动检查和上传安装包' },
+  { key:'runtime', label:labels.runtime, detail:'版本、数据库与监听状态' },
+  { key:'users', label:labels.users, detail:'账户和管理权限' },
+  { key:'audit', label:labels.audit, detail:'管理操作记录' },
+  { key:'backup', label:labels.backup, detail:'主机侧备份与恢复说明' },
+]
+const apps = [
+  { key:'fileSettings', label:'FileDock', detail:'储存配额、公开分发与通知' },
+  { key:'authSettings', label:'AuthDock', detail:'应用授权通知' },
+]
+const settingsGroups = [{ title:'系统设置', entries:systems }, { title:'应用设置', entries:apps }]
 const groups = computed<NavGroup[]>(() => [
   { key:'home', items:[{key:'home', label:labels.home, icon:'home'}] },
   ...(admin.value ? [
     { key:'tools', label:'工具', icon:'folder', items:[{ key:'files', label:labels.files }, { key:'authdock', label:labels.authdock }] },
-    { key:'settings', label:'系统设置', icon:'settings', items:(['runtime','users','notifications','audit','logs','backup'] as const).map(key => ({key,label:labels[key]})) },
+    { key:'logs', items:[{key:'logs', label:labels.logs, icon:'logs'}] },
+    { key:'settings', items:[{key:'settings', label:labels.settings, icon:'settings'}] },
   ] : []),
   { key:'account', items:[{ key:'account', label:labels.account, icon:'user' }] },
 ])
-const section = computed(() => ['files', 'authdock'].includes(page.value) ? '工具' : ['runtime','users','notifications','audit','logs','backup'].includes(page.value) ? '系统设置' : undefined)
+const section = computed(() => ['files', 'authdock'].includes(page.value) ? '工具' :
+  systems.some(entry => entry.key === page.value) ? '系统设置' : apps.some(entry => entry.key === page.value) ? '应用设置' : undefined)
+const activePage = computed(() => section.value && section.value !== '工具' ? 'settings' : page.value)
 const healthText = computed(() => health.value?.status === 'ok' ? '正常' : health.value?.status === 'unavailable' ? '暂不可用' : '状态未知')
 
 async function focusTitle() {
@@ -138,7 +158,7 @@ onBeforeUnmount(() => window.removeEventListener('popstate', onPopstate))
 </script>
 
 <template>
-  <AppShell :authenticated="Boolean(current)" :groups="groups" :current="page" :title="labels[page]"
+  <AppShell :authenticated="Boolean(current)" :groups="groups" :current="activePage" :title="labels[page]"
     :section="section" :user="current?.name" :role="admin ? '管理员' : '成员'"
     :version="admin ? health?.version : undefined" :busy="busy" @navigate="open" @logout="logout">
     <TaskFeedback :message="error" tone="error" />
@@ -152,7 +172,7 @@ onBeforeUnmount(() => window.removeEventListener('popstate', onPopstate))
     </template>
 
     <template v-else>
-    <KeepAlive><FileDock v-if="page === 'files' && admin" /></KeepAlive>
+    <KeepAlive><FileDock v-if="page === 'files' && admin" @settings="open('fileSettings')" /></KeepAlive>
     <template v-if="page === 'home'">
       <PageHeader title="工作台" :description="'欢迎，' + current.name">
         <template v-if="admin" #action>
@@ -191,13 +211,18 @@ onBeforeUnmount(() => window.removeEventListener('popstate', onPopstate))
       </section></div>
     </template>
     <AccountPage v-else-if="page === 'account'" :user="current" @signed-out="signedOut" @user-updated="current = $event" />
-    <UsersPage v-else-if="page === 'users'" @signed-out="signedOut" @back="open('home')" />
-    <RuntimePage v-else-if="page === 'runtime' || page === 'backup'" :key="page" :backup="page === 'backup'" @back="open('home')" />
-    <OperationRecords v-else-if="page === 'audit' || page === 'logs'" :key="page" :kind="page" @back="open('home')" />
+    <UsersPage v-else-if="page === 'users'" @signed-out="signedOut" @back="open('settings')" />
+    <RuntimePage v-else-if="page === 'runtime' || page === 'backup'" :key="page" :backup="page === 'backup'" @back="open('settings')" />
+    <OperationRecords v-else-if="page === 'audit'" @back="open('settings')" />
     <template v-else-if="!admin">
       <PageHeader title="无权访问" description="此页面仅对管理员开放。" />
       <section class="panel"><button class="primary" @click="open('home')">返回工作台</button></section>
     </template>
+    <SystemLogs v-else-if="page === 'logs'" @back="open('home')" />
+    <SettingsIndex v-else-if="page === 'settings'" :descriptors="settingsGroups" @navigate="open" />
+    <ApplicationSettings v-else-if="page === 'fileSettings' || page === 'authSettings'" :key="page"
+      :app="page === 'fileSettings' ? 'filedock' : 'authdock'" @back="open('settings')" />
+    <UpgradeSettings v-else-if="page === 'upgrade'" />
     <AuthDockAdmin v-else-if="page === 'authdock'" />
     <template v-else-if="page === 'notifications'">
       <PageHeader title="通知" description="管理通知通道与查看投递记录。" />

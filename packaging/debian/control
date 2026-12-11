@@ -1,0 +1,12 @@
+Source: nexora-workbench
+Section: web
+Priority: optional
+Maintainer: Nexora Contributors <conrad@ziteng.vip>
+
+Package: nexora-workbench
+Architecture: any
+Depends: ${shlibs:Depends}, systemd, init-system-helpers, ca-certificates, sqv, python3
+Description: self-hosted web workbench
+ Nexora provides FileDock file management, AuthDock OpenID Connect login,
+ and system notifications in a single service. SQLite is used by default;
+ a separate MySQL 8.0 server can be configured for structured data.

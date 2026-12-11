@@ -19,6 +19,8 @@ pub struct App {
     pub secure: bool,
     pub objects: PathBuf,
     pub setup_file: PathBuf,
+    pub gitea_base: Option<url::Url>,
+    pub upgrade_lock: Arc<tokio::sync::Mutex<()>>,
     pub file_lock: Arc<tokio::sync::Mutex<()>>,
     pub pending_upload: Arc<std::sync::atomic::AtomicI64>,
     pub key: Arc<aes_gcm::Aes256Gcm>,

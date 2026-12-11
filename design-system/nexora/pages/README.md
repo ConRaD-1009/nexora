@@ -8,4 +8,5 @@
 | [FileDock](filedock.md) | 文件列表、上传队列和公开下载入口。 |
 | [通知](notifications.md) | 通道选择、设置表单、配置测试及最近投递。 |
 | [AuthDock](authdock.md) | 管理员接入与独立成员授权。 |
-| [运行管理](operations.md) | 运行状态、审计、结构化日志及备份阅读说明。 |
+| [运行管理](operations.md) | 运行状态、审计、备份阅读说明及独立的系统日志查询。 |
+| [设置与软件升级](settings.md) | 系统与应用分组、系统级升级及应用权限。 |
