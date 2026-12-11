@@ -222,9 +222,7 @@ async fn commit_upload(
         .bind(size)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("INSERT OR IGNORE INTO deliveries(channel,operation) SELECT name,? FROM notification_channels WHERE enabled=1 AND file_saved=1").bind(&id).execute(&mut *tx).await.unwrap_or_else(|_| {
-        tracing::warn!("File notification could not be queued"); Default::default()
-    });
+    crate::notifications::enqueue(&mut tx, crate::notifications::Event::FileSaved, &id).await;
     let object = a.objects.join(&id);
     tokio::fs::rename(&stage.0, &object).await?;
     if let Err(error) = tx.commit().await {

@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import { api, loginPasskey, registerPasskey } from './api'
 import logo from './assets/brand/nexora-mark.svg'
 import FileDock from './FileDock.vue'
+import AuthDock from './AuthDock.vue'
 import Notifications from './Notifications.vue'
 
 type User = {id:number; name:string; role:string; active:boolean; mfa:boolean}
@@ -24,7 +25,7 @@ const recovery = ref<string[]>([])
 const keys = ref<string[]>([])
 const password = ref({current:'',replacement:''})
 const admin = computed(() => current.value?.role === 'admin')
-const labels:Record<string,string> = {home:'工作台',files:'FileDock 文件库',notifications:'系统设置 · 通知',users:'用户管理',account:'个人账户'}
+const labels:Record<string,string> = {home:'工作台',files:'FileDock 文件库',authdock:'AuthDock 应用登录',notifications:'系统设置 · 通知',users:'用户管理',account:'个人账户'}
 
 async function run(job:()=>Promise<void>) {
   if (busy.value) return
@@ -103,7 +104,7 @@ onMounted(() => run(load))
       <div class="brand"><img :src="logo" alt="" /> Nexora</div>
       <p class="caption">自托管工具工作台</p>
       <nav v-if="current">
-        <button v-for="key in (admin ? ['home','files','notifications','users','account'] : ['home','account'])" :key="key" :aria-current="page===key ? 'page' : undefined" @click="run(() => open(key))">{{ labels[key] }}</button>
+        <button v-for="key in (admin ? ['home','files','authdock','notifications','users','account'] : ['home','authdock','account'])" :key="key" :aria-current="page===key ? 'page' : undefined" @click="run(() => open(key))">{{ labels[key] }}</button>
       </nav>
       <div v-if="current" class="profile">
         <span>{{ current.name }}</span><small>{{ admin ? '管理员' : '成员' }}</small>
@@ -139,6 +140,7 @@ onMounted(() => run(load))
           <button v-if="admin" class="primary" @click="run(() => open('files'))">打开 FileDock</button>
         </section>
         <FileDock v-if="page==='files' && admin" />
+        <AuthDock v-if="page==='authdock'" :admin="admin" />
         <Notifications v-if="page==='notifications' && admin" />
         <section v-if="page==='users' && admin" class="panel">
           <form class="actions" @submit.prevent="run(createMember)">

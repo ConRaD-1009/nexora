@@ -1,8 +1,4 @@
 use crate::{account::admin, api::*};
-use aes_gcm::{
-    AeadCore, Nonce,
-    aead::{Aead, Payload},
-};
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -44,6 +40,7 @@ enum Config {
 struct Settings {
     enabled: bool,
     file_saved: bool,
+    auth_granted: Option<bool>,
     config: Option<Config>,
     clear: Option<bool>,
 }
@@ -108,48 +105,20 @@ impl Config {
         Ok(())
     }
 }
-pub(crate) fn seal(a: &App, context: &str, bytes: &[u8]) -> Result<String> {
-    let n = aes_gcm::Aes256Gcm::generate_nonce(&mut rand::rngs::OsRng);
-    let data = a
-        .key
-        .encrypt(
-            &n,
-            Payload {
-                msg: bytes,
-                aad: context.as_bytes(),
-            },
-        )
-        .map_err(|_| internal())?;
-    Ok(hex::encode([n.as_slice(), data.as_slice()].concat()))
-}
-pub(crate) fn open(a: &App, context: &str, encoded: &str) -> Result<Vec<u8>> {
-    let bytes = hex::decode(encoded).map_err(|_| internal())?;
-    if bytes.len() < 12 {
-        return Err(internal());
-    }
-    a.key
-        .decrypt(
-            Nonce::from_slice(&bytes[..12]),
-            Payload {
-                msg: &bytes[12..],
-                aad: context.as_bytes(),
-            },
-        )
-        .map_err(|_| internal())
-}
 async fn list(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>> {
     admin(&a, &h).await?;
-    let channels: Vec<(String, bool, bool)> =
-        sqlx::query_as("SELECT name,enabled,file_saved FROM notification_channels ORDER BY name")
-            .fetch_all(&a.db)
-            .await?;
-    let deliveries: Vec<(i64, String, bool, String, i64, i64)> = sqlx::query_as(
-        "SELECT id,channel,test,status,attempts,next_at FROM deliveries ORDER BY id DESC LIMIT 40",
+    let channels: Vec<(String, bool, bool, bool)> = sqlx::query_as(
+        "SELECT name,enabled,file_saved,auth_granted FROM notification_channels ORDER BY name",
+    )
+    .fetch_all(&a.db)
+    .await?;
+    let deliveries: Vec<(i64, String, bool, String, i64, i64, String)> = sqlx::query_as(
+        "SELECT id,channel,test,status,attempts,next_at,event FROM deliveries ORDER BY id DESC LIMIT 40",
     )
     .fetch_all(&a.db)
     .await?;
     Ok(Json(
-        json!({"channels":channels.into_iter().map(|(name,enabled,file_saved)|json!({"name":name,"enabled":enabled,"file_saved":file_saved})).collect::<Vec<_>>(),"deliveries":deliveries.into_iter().map(|(id,channel,test,status,attempts,next_at)|json!({"id":id,"channel":channel,"test":test,"status":status,"attempts":attempts,"next_at":next_at})).collect::<Vec<_>>()}),
+        json!({"channels":channels.into_iter().map(|(name,enabled,file_saved,auth_granted)|json!({"name":name,"enabled":enabled,"file_saved":file_saved,"auth_granted":auth_granted})).collect::<Vec<_>>(),"deliveries":deliveries.into_iter().map(|(id,channel,test,status,attempts,next_at,event)|json!({"id":id,"channel":channel,"test":test,"status":status,"attempts":attempts,"next_at":next_at,"event":if test{"test"}else{&event}})).collect::<Vec<_>>()}),
     ))
 }
 async fn save(
@@ -173,15 +142,16 @@ async fn save(
             .await?;
     } else if let Some(config) = q.config {
         config.check(&name)?;
-        let sealed = seal(
-            &a,
+        let sealed = crate::secrets::seal(
+            &a.key,
             &name,
             &serde_json::to_vec(&config).map_err(|_| internal())?,
         )?;
-        sqlx::query("INSERT INTO notification_channels VALUES (?,?,?,?) ON CONFLICT(name) DO UPDATE SET enabled=excluded.enabled,file_saved=excluded.file_saved,config=excluded.config").bind(&name).bind(q.enabled).bind(q.file_saved).bind(sealed).execute(&mut *tx).await?;
-    } else if sqlx::query("UPDATE notification_channels SET enabled=?,file_saved=? WHERE name=?")
+        sqlx::query("INSERT INTO notification_channels(name,enabled,file_saved,config,auth_granted) VALUES (?,?,?,?,COALESCE(?,0)) ON CONFLICT(name) DO UPDATE SET enabled=excluded.enabled,file_saved=excluded.file_saved,config=excluded.config,auth_granted=COALESCE(?,notification_channels.auth_granted)").bind(&name).bind(q.enabled).bind(q.file_saved).bind(sealed).bind(q.auth_granted).bind(q.auth_granted).execute(&mut *tx).await?;
+    } else if sqlx::query("UPDATE notification_channels SET enabled=?,file_saved=?,auth_granted=COALESCE(?,auth_granted) WHERE name=?")
         .bind(q.enabled)
         .bind(q.file_saved)
+        .bind(q.auth_granted)
         .bind(&name)
         .execute(&mut *tx)
         .await?
@@ -205,7 +175,7 @@ async fn test(State(a): State<App>, h: HeaderMap, Path(name): Path<String>) -> R
     same_origin(&a, &h)?;
     admin(&a, &h).await?;
     channel(&name)?;
-    if sqlx::query("INSERT INTO deliveries(channel,operation,test) SELECT name,?,1 FROM notification_channels WHERE name=? AND enabled=1").bind(token()).bind(name).execute(&a.db).await?.rows_affected()!=1 {return Err(bad("请先配置并启用通道"));}
+    if sqlx::query("INSERT INTO deliveries(channel,operation,test,event) SELECT name,?,1,'test' FROM notification_channels WHERE name=? AND enabled=1").bind(token()).bind(name).execute(&a.db).await?.rows_affected()!=1 {return Err(bad("请先配置并启用通道"));}
     Ok(done())
 }
 async fn retry(State(a): State<App>, h: HeaderMap, Path(id): Path<i64>) -> Result<Json<Value>> {
@@ -214,6 +184,22 @@ async fn retry(State(a): State<App>, h: HeaderMap, Path(id): Path<i64>) -> Resul
     if sqlx::query("UPDATE deliveries SET status='pending',attempts=0,next_at=unixepoch() WHERE id=? AND status='failed' AND channel IN (SELECT name FROM notification_channels WHERE enabled=1)").bind(id).execute(&a.db).await?.rows_affected()!=1 {return Err(missing());}
     Ok(done())
 }
+pub enum Event {
+    FileSaved,
+    AuthGranted,
+}
+
+pub async fn enqueue(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, event: Event, operation: &str) {
+    let event = match event {
+        Event::FileSaved => "file_saved",
+        Event::AuthGranted => "auth_granted",
+    };
+    if sqlx::query("INSERT OR IGNORE INTO deliveries(channel,operation,event) SELECT name,?,? FROM notification_channels WHERE enabled=1 AND CASE ? WHEN 'file_saved' THEN file_saved WHEN 'auth_granted' THEN auth_granted ELSE 0 END")
+        .bind(operation).bind(event).bind(event).execute(&mut **tx).await.is_err() {
+        tracing::warn!(event, "Notification could not be queued");
+    }
+}
+
 pub async fn worker(a: App, client: reqwest::Client) {
     let mut interval = tokio::time::interval(Duration::from_secs(2));
     loop {
@@ -224,15 +210,19 @@ pub async fn worker(a: App, client: reqwest::Client) {
     }
 }
 async fn tick(a: &App, client: &reqwest::Client) -> Result<()> {
-    let candidate:Option<(i64,String,i64,String,bool)>=sqlx::query_as("SELECT d.id,d.channel,d.attempts,c.config,d.test FROM deliveries d JOIN notification_channels c ON c.name=d.channel WHERE d.status='pending' AND d.next_at<=unixepoch() AND c.enabled=1 ORDER BY d.next_at,d.id LIMIT 1").fetch_optional(&a.db).await?;
-    let Some((id, name, attempts, config, test)) = candidate else {
+    let candidate:Option<(i64,String,i64,String,bool,String)>=sqlx::query_as("SELECT d.id,d.channel,d.attempts,c.config,d.test,d.event FROM deliveries d JOIN notification_channels c ON c.name=d.channel WHERE d.status='pending' AND d.next_at<=unixepoch() AND c.enabled=1 ORDER BY d.next_at,d.id LIMIT 1").fetch_optional(&a.db).await?;
+    let Some((id, name, attempts, config, test, event)) = candidate else {
         return Ok(());
     };
-    let accepted = match open(a, &name, &config)
+    let accepted = match crate::secrets::open(&a.key, &name, &config)
         .and_then(|bytes| serde_json::from_slice::<Config>(&bytes).map_err(|_| internal()))
     {
         Ok(config) => matches!(
-            tokio::time::timeout(Duration::from_secs(15), send(client, config, test)).await,
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                send(client, config, if test { "test" } else { &event })
+            )
+            .await,
             Ok(Ok(()))
         ),
         Err(_) => false,
@@ -251,12 +241,13 @@ async fn tick(a: &App, client: &reqwest::Client) -> Result<()> {
 async fn send(
     client: &reqwest::Client,
     config: Config,
-    test: bool,
+    event: &str,
 ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let title = if test {
-        "Nexora 测试通知"
-    } else {
-        "FileDock 文件保存成功"
+    let title = match event {
+        "test" => "Nexora 测试通知",
+        "file_saved" => "FileDock 文件保存成功",
+        "auth_granted" => "AuthDock 交互式授权成功",
+        _ => return Err("Unsupported notification event".into()),
     };
     match config {
         Config::Bark { url, device_key } => {
@@ -281,7 +272,7 @@ async fn send(
         Config::Webhook { url, token } => {
             let req = client
                 .post(url)
-                .json(&json!({"event":if test{"test"}else{"file_saved"},"message":title}));
+                .json(&json!({"event":event,"message":title}));
             let reply = if let Some(token) = token {
                 req.bearer_auth(token)
             } else {

@@ -1,6 +1,7 @@
 mod account;
 mod api;
 mod notifications;
+mod secrets;
 mod tools;
 
 use std::{env, error::Error, io, net::SocketAddr, path::PathBuf};
@@ -87,9 +88,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let objects = data_dir.join("objects");
     tokio::fs::create_dir_all(&objects).await?;
-    if !data_dir.join("instance.key").try_exists()? && sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM notification_channels) OR EXISTS(SELECT 1 FROM users WHERE totp IS NOT NULL)").fetch_one(&database).await? {
+    if !data_dir.join("instance.key").try_exists()? && sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM notification_channels) OR EXISTS(SELECT 1 FROM users WHERE totp IS NOT NULL) OR EXISTS(SELECT 1 FROM authdock_signing)").fetch_one(&database).await? {
         return Err(io::Error::other("Missing instance.key for encrypted data").into());
     }
+    let key = load_key(&data_dir)?;
+    let authdock = tools::authdock::keys::Keys::load(&database, &key, &origin).await?;
     let state = api::App {
         db: database.clone(),
         origin,
@@ -97,7 +100,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         objects,
         setup_file: data_dir.join("setup-code"),
         file_lock: Default::default(),
-        key: load_key(&data_dir)?.into(),
+        key: key.into(),
+        authdock: authdock.into(),
         passkeys: account::passkeys::Passkeys::new(&parsed)?.into(),
     };
     tools::filedock::clean(&state).await?;
@@ -115,12 +119,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .nest("/api/account", account::routes())
         .nest("/api/system", notifications::routes())
         .merge(tools::filedock::routes())
+        .merge(tools::authdock::routes())
+        .route(
+            "/oidc/interaction/{id}",
+            get_service(ServeFile::new(index.clone())),
+        )
         .route("/api/health", get(health))
         .layer(axum::middleware::map_response(
             |mut res: axum::response::Response| async move {
                 use axum::http::{HeaderValue, header};
                 res.headers_mut()
                     .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                res.headers_mut().insert(
+                    header::REFERRER_POLICY,
+                    HeaderValue::from_static("no-referrer"),
+                );
+                res.headers_mut().insert(
+                    header::CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static("frame-ancestors 'none'"),
+                );
                 res
             },
         ));

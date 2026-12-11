@@ -18,6 +18,7 @@ pub struct App {
     pub setup_file: PathBuf,
     pub file_lock: Arc<tokio::sync::Mutex<()>>,
     pub key: Arc<aes_gcm::Aes256Gcm>,
+    pub authdock: Arc<crate::tools::authdock::keys::Keys>,
     pub passkeys: Arc<crate::account::passkeys::Passkeys>,
 }
 

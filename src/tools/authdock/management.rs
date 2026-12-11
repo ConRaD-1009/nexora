@@ -1,0 +1,191 @@
+use super::parse_redirect;
+use crate::{account, api::*};
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::HeaderMap,
+    routing::{delete, get, post},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+
+pub fn routes() -> Router<App> {
+    Router::new()
+        .route("/clients", get(clients).post(create))
+        .route("/clients/{id}", post(change_status))
+        .route("/clients/{id}/rotate", post(rotate))
+        .route("/clients/{id}/grants", get(grants))
+        .route("/clients/{id}/grants/{user}", delete(revoke))
+        .route("/grants", get(my_grants))
+        .route("/grants/{id}", delete(revoke_own))
+}
+#[derive(sqlx::FromRow, Serialize)]
+struct Client {
+    id: String,
+    name: String,
+    confidential: bool,
+    enabled: bool,
+}
+async fn clients(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>> {
+    account::admin(&a, &h).await?;
+    let rows:Vec<Client>=sqlx::query_as("SELECT id,name,secret_digest IS NOT NULL AS confidential,enabled FROM authdock_clients ORDER BY name,id").fetch_all(&a.db).await?;
+    let redirects: Vec<(String, String)> =
+        sqlx::query_as("SELECT client_id,uri FROM authdock_redirects ORDER BY uri")
+            .fetch_all(&a.db)
+            .await?;
+    Ok(Json(json!({"clients":rows.into_iter().map(|c| {
+        let uris:Vec<_>=redirects.iter().filter(|(id,_)|id==&c.id).map(|(_,uri)|uri).collect();
+        json!({"id":c.id,"name":c.name,"confidential":c.confidential,"enabled":c.enabled,"redirect_uris":uris})
+    }).collect::<Vec<_>>()})))
+}
+#[derive(Deserialize)]
+struct New {
+    name: String,
+    confidential: bool,
+    redirect_uris: Vec<String>,
+}
+async fn create(State(a): State<App>, h: HeaderMap, Json(q): Json<New>) -> Result<Json<Value>> {
+    same_origin(&a, &h)?;
+    account::admin(&a, &h).await?;
+    let name = q.name.trim();
+    if name.is_empty() || name.len() > 160 || name.chars().any(char::is_control) {
+        return Err(bad("应用名称无效"));
+    }
+    if !(1..=16).contains(&q.redirect_uris.len()) {
+        return Err(bad("请填写 1 至 16 个回调地址"));
+    }
+    let mut uris = BTreeSet::new();
+    let mut sector: Option<String> = None;
+    for uri in &q.redirect_uris {
+        let url = parse_redirect(uri)?;
+        let host = url.host_str().ok_or_else(internal)?;
+        if sector.as_deref().is_some_and(|previous| previous != host) {
+            return Err(bad("同一客户端的回调必须使用同一主机名"));
+        }
+        sector = Some(host.to_owned());
+        if !uris.insert(uri) {
+            return Err(bad("回调地址不能重复"));
+        }
+    }
+    let id = token();
+    let secret = q.confidential.then(token);
+    let mut tx = a.db.begin().await?;
+    sqlx::query("INSERT INTO authdock_clients(id,name,sector,secret_digest) VALUES(?,?,?,?)")
+        .bind(&id)
+        .bind(name)
+        .bind(sector.ok_or_else(internal)?)
+        .bind(secret.as_deref().map(digest))
+        .execute(&mut *tx)
+        .await?;
+    for uri in uris {
+        sqlx::query("INSERT INTO authdock_redirects(client_id,uri) VALUES(?,?)")
+            .bind(&id)
+            .bind(uri)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(Json(json!({"client_id":id,"client_secret":secret})))
+}
+#[derive(Deserialize)]
+struct ClientStatus {
+    enabled: bool,
+}
+async fn change_status(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(q): Json<ClientStatus>,
+) -> Result<Json<Value>> {
+    same_origin(&a, &h)?;
+    account::admin(&a, &h).await?;
+    let mut tx = a.db.begin().await?;
+    if sqlx::query("UPDATE authdock_clients SET enabled=? WHERE id=?")
+        .bind(q.enabled)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+        == 0
+    {
+        return Err(missing());
+    }
+    if !q.enabled {
+        for statement in [
+            "DELETE FROM authdock_requests WHERE client_id=?",
+            "DELETE FROM authdock_grants WHERE client_id=?",
+        ] {
+            sqlx::query(statement).bind(&id).execute(&mut *tx).await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(done())
+}
+async fn rotate(State(a): State<App>, h: HeaderMap, Path(id): Path<String>) -> Result<Json<Value>> {
+    same_origin(&a, &h)?;
+    account::admin(&a, &h).await?;
+    let mut tx = a.db.begin().await?;
+    let secret = token();
+    if sqlx::query(
+        "UPDATE authdock_clients SET secret_digest=? WHERE id=? AND secret_digest IS NOT NULL",
+    )
+    .bind(digest(&secret))
+    .bind(&id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 0
+    {
+        return Err(bad("只有机密客户端可以轮换密钥"));
+    }
+    for statement in [
+        "DELETE FROM authdock_requests WHERE client_id=?",
+        "DELETE FROM authdock_codes WHERE client_id=?",
+        "DELETE FROM authdock_access WHERE client_id=?",
+    ] {
+        sqlx::query(statement).bind(&id).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(Json(json!({"client_id":id,"client_secret":secret})))
+}
+async fn grants(State(a): State<App>, h: HeaderMap, Path(id): Path<String>) -> Result<Json<Value>> {
+    account::admin(&a, &h).await?;
+    let rows:Vec<(i64,String,bool)>=sqlx::query_as("SELECT g.user_id,u.name,g.profile FROM authdock_grants g JOIN users u ON u.id=g.user_id WHERE g.client_id=? AND u.active=1 ORDER BY u.name").bind(id).fetch_all(&a.db).await?;
+    Ok(Json(
+        json!({"grants":rows.into_iter().map(|(id,name,profile)|json!({"id":id,"name":name,"profile":profile})).collect::<Vec<_>>()}),
+    ))
+}
+async fn revoke(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path((id, user)): Path<(String, i64)>,
+) -> Result<Json<Value>> {
+    same_origin(&a, &h)?;
+    account::admin(&a, &h).await?;
+    remove_grant(&a, &id, user).await
+}
+async fn my_grants(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>> {
+    let (user, _, _) = account::user(&a, &h).await?;
+    let rows:Vec<(String,String,bool)>=sqlx::query_as("SELECT g.client_id,c.name,g.profile FROM authdock_grants g JOIN authdock_clients c ON c.id=g.client_id WHERE g.user_id=? AND c.enabled=1 ORDER BY c.name").bind(user).fetch_all(&a.db).await?;
+    Ok(Json(
+        json!({"grants":rows.into_iter().map(|(id,name,profile)|json!({"id":id,"name":name,"profile":profile})).collect::<Vec<_>>()}),
+    ))
+}
+async fn revoke_own(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    same_origin(&a, &h)?;
+    let (user, _, _) = account::user(&a, &h).await?;
+    remove_grant(&a, &id, user).await
+}
+async fn remove_grant(a: &App, client: &str, user: i64) -> Result<Json<Value>> {
+    sqlx::query("DELETE FROM authdock_grants WHERE client_id=? AND user_id=?")
+        .bind(client)
+        .bind(user)
+        .execute(&a.db)
+        .await?;
+    Ok(done())
+}

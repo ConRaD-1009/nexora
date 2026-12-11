@@ -3,11 +3,11 @@ import {onMounted,onUnmounted,reactive,ref} from 'vue'
 import {api} from './api'
 const names = ['bark','webhook','smtp'] as const
 type Name = typeof names[number]
-type Channel = {name:Name;enabled:boolean;file_saved:boolean}
-type Delivery = {id:number;channel:Name;test:boolean;status:string;attempts:number;next_at:number}
+type Channel = {name:Name;enabled:boolean;file_saved:boolean;auth_granted:boolean}
+type Delivery = {id:number;channel:Name;test:boolean;status:string;attempts:number;next_at:number;event:string}
 const labels = {bark:'Bark',webhook:'HTTPS Webhook',smtp:'SMTP'}
 const descriptions:Record<string,string> = {pending:'待发送',accepted:'通道已接受',failed:'失败',cancelled:'已取消'}
-function blank() {return {enabled:false,file_saved:false,replace:false,url:'',token:'',device_key:'',host:'',port:465,username:'',password:'',from:'',to:''}}
+function blank() {return {enabled:false,file_saved:false,auth_granted:false,replace:false,url:'',token:'',device_key:'',host:'',port:465,username:'',password:'',from:'',to:''}}
 const form = reactive({bark:blank(),webhook:blank(),smtp:blank()})
 const channels = ref<Channel[]>([])
 const deliveries = ref<Delivery[]>([])
@@ -20,7 +20,7 @@ async function load(sync=false) {
   channels.value=data.channels; deliveries.value=data.deliveries
   if(sync) for (const name of names) {
     const saved=channels.value.find(c=>c.name===name)
-    Object.assign(form[name],blank(),{enabled:saved?.enabled||false,file_saved:saved?.file_saved||false})
+    Object.assign(form[name],blank(),{enabled:saved?.enabled||false,file_saved:saved?.file_saved||false,auth_granted:saved?.auth_granted||false})
   }
 }
 async function run(job:()=>Promise<void>) {
@@ -34,9 +34,9 @@ async function save(name:Name,clear=false) {
   const config=clear||!f.replace ? undefined : name==='smtp'
     ? {kind:name,host:f.host,port:f.port,username:f.username,password:f.password,from:f.from,to:f.to}
     : {kind:name,url:f.url,...(name==='webhook' ? {token:f.token||null} : {device_key:f.device_key})}
-  await api('system/notifications/'+name,'PUT',{enabled:!clear&&f.enabled,file_saved:!clear&&f.file_saved,clear,config})
+  await api('system/notifications/'+name,'PUT',{enabled:!clear&&f.enabled,file_saved:!clear&&f.file_saved,auth_granted:!clear&&f.auth_granted,clear,config})
   await load()
-  Object.assign(f,blank(),{enabled:!clear&&f.enabled,file_saved:!clear&&f.file_saved})
+  Object.assign(f,blank(),{enabled:!clear&&f.enabled,file_saved:!clear&&f.file_saved,auth_granted:!clear&&f.auth_granted})
   message.value=clear ? '配置已清除。' : '设置已保存。'
 }
 async function test(name:Name) {
@@ -57,6 +57,7 @@ onUnmounted(()=>window.clearInterval(refresh))
         <div class="actions">
           <label class="check"><input v-model="form[name].enabled" type="checkbox" />启用通道</label>
           <label class="check"><input v-model="form[name].file_saved" type="checkbox" />FileDock 文件保存成功</label>
+          <label class="check"><input v-model="form[name].auth_granted" type="checkbox" />AuthDock 交互式授权成功</label>
           <label class="check"><input v-model="form[name].replace" type="checkbox" />输入或替换配置</label>
         </div>
         <template v-if="form[name].replace">
@@ -86,7 +87,7 @@ onUnmounted(()=>window.clearInterval(refresh))
       <button :disabled="busy" @click="run(()=>load())">刷新记录</button>
       <p v-if="!deliveries.length">还没有投递记录。</p>
       <ul class="rows"><li v-for="d in deliveries" :key="d.id">
-        <strong>{{labels[d.channel]}} · {{d.test ? '测试' : '文件保存'}}</strong>
+        <strong>{{labels[d.channel]}} · {{d.test ? '测试' : d.event==='auth_granted' ? '应用授权' : '文件保存'}}</strong>
         <span>{{ descriptions[d.status] ?? d.status }} · 尝试 {{d.attempts}} 次</span>
         <button v-if="d.status==='failed'" :disabled="busy || !channels.some(c=>c.name===d.channel&&c.enabled)" @click="run(async()=>{await api('system/notifications/deliveries/'+d.id+'/retry','POST');await load()})">重试</button>
       </li></ul>

@@ -27,3 +27,5 @@ lettre = { version = "0.11", default-features = false, features = ["builder", "s
 aes-gcm = "0.10"
 webauthn-rs = "0.5"
 uuid = "1"
+base64 = "0.22"
+openssl = "0.10"

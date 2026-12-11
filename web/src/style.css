@@ -49,3 +49,6 @@ input[hidden]{display:none}
 .edit{background:#edf5fe;border-radius:.6rem;padding:.75rem}
 progress{width:100%;accent-color:#2168af}
 @media(max-width:720px){.shell{grid-template-columns:1fr}aside{padding:1rem;border:0;border-bottom:1px solid #c9ddf2}nav{display:flex;flex-wrap:wrap;margin:.3rem 0}.profile{display:flex;align-items:center;gap:.6rem}main{padding:1rem}.auth{margin:0}}
+textarea{font:inherit;width:100%;padding:.5rem .6rem;border:1px solid #b9cee4;border-radius:.5rem;resize:vertical;color:inherit}
+.oidc-entry{border-top:1px solid #e5edf8;margin-top:.75rem;padding-top:.65rem;overflow-wrap:anywhere}
+.oidc-entry ul{margin:.3rem 0 .5rem;padding-left:1.3rem}

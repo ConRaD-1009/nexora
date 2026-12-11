@@ -84,7 +84,7 @@ pub(super) fn set_cookie(app: &App, value: &str, age: i64) -> Result<HeaderMap> 
     h.insert(
         header::SET_COOKIE,
         HeaderValue::from_str(&format!(
-            "nexora_session={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={age}{}",
+            "nexora_session={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={age}{}",
             if app.secure { "; Secure" } else { "" }
         ))
         .map_err(|_| internal())?,
@@ -93,9 +93,20 @@ pub(super) fn set_cookie(app: &App, value: &str, age: i64) -> Result<HeaderMap> 
     Ok(h)
 }
 pub type User = (i64, String, String);
+pub fn session_digest(h: &HeaderMap) -> Option<String> {
+    cookie(h).map(digest)
+}
+pub async fn session<'e>(
+    db: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    sid: &str,
+) -> Result<Option<User>> {
+    Ok(sqlx::query_as("SELECT u.id,u.name,u.role FROM users u JOIN sessions s ON s.user_id=u.id WHERE s.digest=? AND s.expires>unixepoch() AND u.active=1")
+        .bind(sid).fetch_optional(db).await?)
+}
 pub async fn user(app: &App, h: &HeaderMap) -> Result<User> {
-    sqlx::query_as("SELECT u.id,u.name,u.role FROM users u JOIN sessions s ON s.user_id=u.id WHERE s.digest=? AND s.expires>unixepoch() AND u.active=1")
-    .bind(digest(cookie(h).ok_or_else(denied)?)).fetch_optional(&app.db).await?.ok_or_else(denied)
+    session(&app.db, &session_digest(h).ok_or_else(denied)?)
+        .await?
+        .ok_or_else(denied)
 }
 pub async fn admin(app: &App, h: &HeaderMap) -> Result<i64> {
     let (id, _, role) = user(app, h).await?;
@@ -255,8 +266,8 @@ async fn login(
     if sqlx::query("INSERT INTO sessions SELECT ?,id,unixepoch()+? FROM users WHERE id=? AND active=1 AND password=? AND totp IS ?").bind(digest(&raw)).bind(TTL).bind(id).bind(current).bind(&secret).execute(&mut *tx).await?.rows_affected()!=1 {return Err(denied());}
     if let Some(secret) = secret {
         let code = input.code.as_deref().ok_or_else(denied)?;
-        let secret = String::from_utf8(crate::notifications::open(
-            &a,
+        let secret = String::from_utf8(crate::secrets::open(
+            &a.key,
             &format!("totp:{id}"),
             &secret,
         )?)
@@ -497,8 +508,8 @@ async fn mfa_enable(
     if sqlx::query(
         "UPDATE users SET totp=?,last_totp_step=? WHERE id=? AND totp IS NULL AND active=1",
     )
-    .bind(crate::notifications::seal(
-        &a,
+    .bind(crate::secrets::seal(
+        &a.key,
         &format!("totp:{id}"),
         input.secret.as_bytes(),
     )?)
