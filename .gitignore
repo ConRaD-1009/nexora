@@ -17,6 +17,7 @@ target/
 *.pem
 *.pfx
 *.p12
+/key/signing-gnupg/
 
 # Local verification
 test/
