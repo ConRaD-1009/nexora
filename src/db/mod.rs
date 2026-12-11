@@ -12,7 +12,7 @@ use sqlx::{
 };
 use std::{env, io, path::Path, time::Duration};
 
-static SQLITE_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+static SQLITE_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/sqlite");
 const SQLITE_FILE: &str = "nexora.sqlite3";
 const MYSQL_MARKER: &str = "mysql-storage-id";
 
