@@ -1,8 +1,11 @@
+//! 定义应用事件与通知通道的投递条件，以及设置变更后的待发送处理。
+
 use crate::{api::*, db};
 use serde::Serialize;
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy)]
+/// 应用主动产生的通知事件，不含管理员手动触发的测试投递。
 pub enum Event {
     FileSaved,
     AuthGranted,
@@ -30,8 +33,8 @@ impl Event {
     }
 }
 
-// Test sends bypass only application routing. Normal deliveries must satisfy
-// the system toggle, channel availability, application permission and event route.
+// 测试只跳过应用路由，仍受系统开关和通道状态约束。
+// 正常投递还需满足应用权限、事件开关和对应通道订阅。
 pub(super) const CAN_DELIVER: &str = "EXISTS (
     SELECT 1 FROM notification_channels c
     JOIN notification_preferences p ON p.id=1
@@ -52,6 +55,7 @@ pub async fn system_enabled<'e>(exec: impl Into<db::Executor<'e>>) -> Result<boo
     )
 }
 
+/// 只取消与当前策略不符的待发送记录，已处理的历史保留。
 pub(super) async fn cancel_pending(tx: &mut db::Transaction) -> Result<()> {
     let sql = format!(
         "UPDATE deliveries AS d SET status='cancelled' WHERE d.status='pending' AND NOT {CAN_DELIVER}"
@@ -75,6 +79,7 @@ pub struct AppNotifications {
     channels: Vec<AppChannel>,
 }
 
+/// 读取应用策略；仅管理视图请求通道订阅信息。
 pub async fn application(
     tx: &mut db::Transaction,
     event: Event,
@@ -109,6 +114,7 @@ pub async fn application(
     })
 }
 
+/// 校验订阅的通道后保存策略，并在同一事务内取消不再允许的投递。
 pub async fn update_application(
     tx: &mut db::Transaction,
     event: Event,

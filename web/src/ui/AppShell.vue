@@ -1,4 +1,6 @@
 <script setup lang="ts">
+/** 统一桌面侧栏、移动端导航抽屉和独立页面的外框。 */
+
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import logo from '../assets/brand/nexora-mark.svg'
 import NavigationList, { type NavGroup } from './NavigationList.vue'

@@ -1,4 +1,6 @@
 <script setup lang="ts">
+/** 按操作者和结果查询审计记录，并展开单条记录的处理详情。 */
+
 import { computed, onMounted, ref } from 'vue'
 import { api, ApiError } from '../api'
 import DataList from '../ui/DataList.vue'
@@ -20,6 +22,7 @@ const clock = new Intl.DateTimeFormat('zh-CN',{dateStyle:'short',timeStyle:'medi
 const matches = computed(() => records.value?.length === 0)
 const zero = computed(() => applied.value ? '没有符合筛选条件的记录。' : '尚无记录。')
 
+// 只有查询成功才更新筛选状态，区分没有记录和没有匹配结果。
 async function search() {
   if (loading.value) return
   loading.value = true

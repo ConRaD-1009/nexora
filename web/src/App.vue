@@ -1,4 +1,6 @@
 <script setup lang="ts">
+/** 装配登录后的工作台、角色导航和客户端路由。界面入口不替代服务端鉴权。 */
+
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import AccountPage from './account/AccountPage.vue'
 import AuthFlow from './account/AuthFlow.vue'
@@ -56,6 +58,7 @@ const settingsGroups = computed(() => [
   ...(admin.value ? [{ title:'系统设置', entries:systems }] : []),
   { title:'应用设置', entries:apps },
 ])
+// 工作台只渲染当前角色可见的入口，系统权限以 API 对会话的校验为准。
 const adminOnly = new Set<Page>(['runtime','users','notifications','audit','logs','backup','upgrade'])
 const toolLabels = computed(() => admin.value ? { files:labels.files, authdock:labels.authdock }
   : { files:'FileDock 公开文件', authdock:'AuthDock 已授权应用' })
@@ -78,6 +81,7 @@ async function focusTitle() {
   document.querySelector<HTMLElement>('#main-content [data-page-title]')?.focus()
 }
 
+// 导航同时更新地址和页标题焦点，兼容深链接和浏览器历史。
 function open(key: string, replace = false) {
   if (!Object.hasOwn(routes, key)) return
   const next = key as Page
@@ -111,6 +115,7 @@ async function loadHealth() {
   }
 }
 
+// 只把 401 视为未登录；其他异常进入连接失败状态，不误导为首装。
 async function initialize() {
   loading.value = true
   startupFailed.value = false

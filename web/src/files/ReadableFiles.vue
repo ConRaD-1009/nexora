@@ -1,4 +1,6 @@
 <script setup lang="ts">
+/** 为普通成员展示服务端允许读取的公开文件，不提供文件写操作。 */
+
 import { onMounted, ref } from 'vue'
 import { api } from '../api'
 import { errorText } from '../account/types'

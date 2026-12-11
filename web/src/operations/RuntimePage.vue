@@ -1,4 +1,6 @@
 <script setup lang="ts">
+/** 显示实例实际运行配置与健康状态，并提供主机侧备份恢复说明。 */
+
 import { onMounted, ref } from 'vue'
 import { api, ApiError } from '../api'
 import PageHeader from '../ui/PageHeader.vue'

@@ -1,3 +1,5 @@
+//! 读取 GitHub 与 Gitea 的发布和附件，限制仓库凭据的发送范围。
+
 use super::{Stored, package::Upload, version};
 use crate::api::*;
 use reqwest::{Client, Response, StatusCode, header};
@@ -5,6 +7,7 @@ use serde::Deserialize;
 use std::time::Duration;
 use url::Url;
 
+/// 规范化受信任的 HTTPS 基址，保留实例子路径以便拼接 API 地址。
 pub(super) fn gitea_base(value: &str) -> Option<Url> {
     if value.len() > 2048 {
         return None;
@@ -17,6 +20,7 @@ pub(super) fn gitea_base(value: &str) -> Option<Url> {
     Some(base)
 }
 
+/// 关闭客户端自动重定向，附件改址由下载逻辑单独检查。
 pub fn client() -> std::result::Result<Client, reqwest::Error> {
     Client::builder()
         .https_only(true)
@@ -110,6 +114,7 @@ impl Repository {
         }
     }
 
+    /// 只考虑有配套签名的稳定发布附件，选择比已安装包更高的最大版本。
     pub async fn newest(&self, installed: &str) -> Result<Option<Candidate>> {
         let current = version(installed).ok_or_else(internal)?;
         let mut api = self.api.clone();
@@ -194,6 +199,7 @@ impl Repository {
         Ok(newest.map(|(_, candidate)| candidate))
     }
 
+    /// 下载签名与安装包，并通过和手动上传相同的验证流程提交。
     pub async fn stage(&self, installed: &str, candidate: &Candidate) -> Result<String> {
         let upload = Upload::new().await?;
         upload
@@ -214,10 +220,11 @@ impl Repository {
         } else {
             Url::parse(&asset.browser_download_url).map_err(|_| bad("发布附件下载地址无效"))?
         };
-        // Gitea's web download route accepts personal access tokens via Basic auth. Keep it confined to the administrator-configured Gitea origin.
+        // Gitea 的网页下载接口通过 Basic 认证接收个人访问令牌，仅向管理员配置的来源发送。
         if !valid_https(&url) || url.origin() != self.base.origin() {
             return Err(bad("发布附件不在可信仓库地址"));
         }
+        // 允许受信任的 GitHub CDN 接管下载，但跨来源请求不携带仓库认证头。
         for _ in 0..4 {
             let request = self
                 .client

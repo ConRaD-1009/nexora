@@ -1,4 +1,6 @@
 <script setup lang="ts">
+/** 承载单次 OIDC 授权交互。是否已登录、可授权范围及最终跳转由服务端确认。 */
+
 import { nextTick, onMounted, ref } from 'vue'
 import { api, ApiError } from '../api'
 import AuthFlow from '../account/AuthFlow.vue'
@@ -37,6 +39,7 @@ async function prepare() {
   }
 }
 
+// 仅按服务端返回的跳转结果离开授权页，浏览器不自行拼接回调。
 async function decide(allow: boolean) {
   if (!consent.value || busy.value) return
   busy.value = true

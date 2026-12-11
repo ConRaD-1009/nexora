@@ -1,9 +1,12 @@
+/** 封装同源 JSON API 与浏览器通行密钥交互，并以 HTTP 状态区分操作失败。 */
+
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
     super(message)
   }
 }
 
+/** 普通请求发送 JSON，传入 File 时保留原始文件体。错误包含 HTTP 状态。 */
 export async function api<T = unknown>(path: string, method = 'GET', data?: unknown): Promise<T> {
   const raw = data instanceof File
   const response = await fetch('/api/' + path, {
@@ -28,6 +31,7 @@ export const supportsPasskeys = () => window.isSecureContext
   && typeof window.PublicKeyCredential?.parseCreationOptionsFromJSON === 'function'
   && typeof navigator.credentials?.get === 'function'
 
+// 先向服务端领取挑战，再交由浏览器与凭据提供方交互，最后提交验证结果。
 async function passkey(path: string, create: boolean, name?: string) {
   if (!supportsPasskeys()) throw new Error('此浏览器或访问地址不支持通行密钥，请使用 HTTPS 或本机地址。')
   const {id, options} = await api<Ceremony>('account/passkeys/' + path, 'POST', name ? { name } : undefined)

@@ -1,3 +1,5 @@
+//! 提供管理员可见的运行状态、结构化日志和操作审计，不采集请求正文。
+
 use crate::db;
 use crate::{
     account::{admin, user},
@@ -113,6 +115,7 @@ async fn audit_list(
         .await?,
     ))
 }
+// 分页使用时间与记录 ID 的复合游标，同一秒内的多个事件也保持稳定顺序。
 async fn log_list(
     State(a): State<App>,
     h: HeaderMap,
@@ -167,6 +170,7 @@ async fn log_list(
     ))
 }
 
+/// 记录业务操作结果。审计库不可用时只在服务日志报告写入失败。
 pub async fn audit(a: &App, actor: &str, action: &str, target: &str, result: &str, detail: &str) {
     if db::query(
         "INSERT INTO audit_records(at,actor,action,target,result,detail) VALUES (?,?,?,?,?,?)",
@@ -185,6 +189,7 @@ pub async fn audit(a: &App, actor: &str, action: &str, target: &str, result: &st
     }
 }
 
+/// 保存供日志界面查询的脱敏事件，可关联具体通知投递。
 pub async fn log(
     a: &App,
     level: &str,
@@ -210,6 +215,7 @@ pub async fn log(
     }
 }
 
+// 只识别明确支持的管理操作，审计对象由固定规则构造而非拼接原始请求路径。
 fn safe_route(method: &Method, path: &str) -> Option<(&'static str, String)> {
     let parts: Vec<_> = path.split('/').collect();
     let label = match parts.as_slice() {
@@ -287,6 +293,7 @@ fn safe_id(label: &str, raw: &str) -> Option<String> {
         .then(|| format!("{label} {}", &raw[..12]))
 }
 
+/// 处理请求前确认操作者，处理后用实际 HTTP 结果写审计，不读取请求或响应正文。
 pub async fn record_request(State(a): State<App>, request: Request, next: Next) -> Response {
     let path = request
         .extensions()

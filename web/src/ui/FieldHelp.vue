@@ -1,4 +1,6 @@
 <script setup lang="ts">
+/** 提供可悬停、可聚焦、可触摸的字段提示，并将提示限制在可视区域内。 */
+
 import { nextTick, onBeforeUnmount, onMounted, ref, useId } from 'vue'
 import UiIcon from './UiIcon.vue'
 
@@ -15,6 +17,7 @@ let timer: ReturnType<typeof setTimeout> | undefined
 let keyboardFocus = false
 let pinned = false
 
+// 空间不足时把提示移到锚点上方，并约束坐标以避免越过视口边缘。
 function position() {
   if (!open.value || !button.value || !tip.value) return
   const anchor = button.value.getBoundingClientRect()

@@ -1,3 +1,5 @@
+/** 维护当前浏览器的主题偏好，并同步系统配色和其他标签页的偏好变化。 */
+
 import { readonly, ref } from 'vue'
 
 const storageKey = 'nexora-theme'
@@ -25,7 +27,7 @@ export function setTheme(value: string) {
   preference.value = parse(value)
   applyTheme()
   try { window.localStorage.setItem(storageKey, preference.value) }
-  catch { /* The choice still applies until this page is reloaded. */ }
+  catch { /* 存储不可用时，主题仍在本页生效，直到重新加载。 */ }
 }
 
 applyTheme()

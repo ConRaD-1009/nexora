@@ -1,4 +1,6 @@
 <script setup lang="ts">
+/** 为管理员提供成员邀请、重置、停用和会话撤销入口。 */
+
 import { nextTick, onMounted, ref } from 'vue'
 import { api, ApiError } from '../api'
 import ConfirmDialog, { type Confirmation } from '../ui/ConfirmDialog.vue'
@@ -39,6 +41,7 @@ async function run(job: () => Promise<void>) {
 
 async function load() { members.value = await api<Member[]>('account/users') }
 
+// 邀请返回一次性代码，保持在当前视图中，由管理员私下交付。
 async function invite() {
   const label = name.value.trim()
   if (!label) {
@@ -52,6 +55,7 @@ async function invite() {
   await load()
 }
 
+// 停用、重置和撤销会话影响不同，确认信息对应具体账户和动作。
 function ask(user: Member, action: 'reset' | 'disable' | 'revoke_sessions') {
   const label = { reset:'重置账户', disable:'停用账户', revoke_sessions:'撤销会话' }[action]
   const detail = {

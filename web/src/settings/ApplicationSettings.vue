@@ -1,4 +1,6 @@
 <script setup lang="ts">
+/** 管理应用的存储与通知策略，为普通成员提供不含编辑操作的基础设置视图。 */
+
 import { computed, onMounted, ref } from 'vue'
 import { api } from '../api'
 import { errorText } from '../account/types'
@@ -29,6 +31,7 @@ const event = ref(false)
 const selected = ref<Channel['name'][]>([])
 const path = 'system/apps/' + props.app
 const quotaError = ref('')
+// 比较草稿与已保存快照，只有确实发生变化才允许保存。
 const dirty = computed(() => {
   const original = loaded.value
   if (!original) return false
@@ -77,6 +80,7 @@ function save() {
     notice.value = '应用设置已保存。'
   })
 }
+// 配额降低先做本地预检；服务端仍按最新用量校验。
 function submit() {
   if (props.readOnly || !dirty.value || busy.value) return
   const storage = loaded.value?.storage

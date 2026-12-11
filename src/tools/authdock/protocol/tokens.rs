@@ -1,3 +1,5 @@
+//! 处理授权码兑换与 UserInfo 请求，校验客户端、登录会话和授权范围。
+
 use crate::db;
 use crate::{
     account,
@@ -122,6 +124,7 @@ fn valid_verifier(s: &str) -> bool {
         && s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"-._~".contains(&c))
 }
+// 区分 Basic 与表单凭据的来源，避免同一请求混用两套客户端认证信息。
 fn credentials(h: &HeaderMap, q: &TokenForm) -> OAuthResult<(String, Option<String>)> {
     let (id, secret) = if let Some(auth) = h.get(header::AUTHORIZATION) {
         let (scheme, text) = auth
@@ -161,6 +164,7 @@ fn credentials(h: &HeaderMap, q: &TokenForm) -> OAuthResult<(String, Option<Stri
     Ok((id, secret))
 }
 
+/// 兑换一次性授权码。校验客户端、回调地址、PKCE 和会话后再签发令牌。
 pub(super) async fn token(
     State(a): State<App>,
     h: HeaderMap,
@@ -226,6 +230,7 @@ pub(super) async fn token(
         at_hash: URL_SAFE_NO_PAD.encode(&Sha256::digest(access.as_bytes())[..16]),
         nonce: row.nonce.as_deref(),
     })?;
+    // 消费授权码与保存访问令牌在同一事务内完成，防止重复使用。
     db::query("DELETE FROM authdock_codes WHERE digest=?")
         .bind(code_digest)
         .execute(&mut tx)
@@ -246,6 +251,7 @@ pub(super) async fn token(
     })))
 }
 
+/// 根据令牌的授权范围返回身份信息，已失效的客户端或会话不能继续查询。
 pub(super) async fn userinfo(State(a): State<App>, h: HeaderMap) -> OAuthResult<Json<Value>> {
     if h.get_all(header::AUTHORIZATION).iter().count() != 1 {
         return Err(invalid_token());

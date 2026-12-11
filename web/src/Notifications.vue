@@ -1,4 +1,6 @@
 <script setup lang="ts">
+/** 管理系统通知、通道草稿和近期投递记录，分开表示入队、接受与失败。 */
+
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { api } from './api'
 import ConfirmDialog, { type Confirmation } from './ui/ConfirmDialog.vue'
@@ -49,6 +51,7 @@ const secretFields = computed<{ key:InputField; label:string; help:string; type?
       : [{key:'username',label:'SMTP 用户名',help:'需要身份验证时填写。'},
          {key:'password',label:'SMTP 密码',help:'邮件服务要求使用应用专用密码时，填写该密码。',type:'password'}])
 
+// 每种通道各有草稿；切换通道不把未保存值写回概览。
 const drafts = reactive({ bark:blank(), webhook:blank(), smtp:blank() })
 const form = computed(() => drafts[selected.value])
 const fieldErrors = ref<Partial<Record<InputField | 'mode', string>>>({})
@@ -123,6 +126,7 @@ function config(name: Name) {
     ? { kind:name, host:f.host.trim(), port:f.port, username:f.username, password:f.password, from:f.from.trim(), to:f.to.trim() }
     : { kind:name, url:f.url.trim(), ...(name === 'bark' ? {device_key:f.device_key} : {token:f.token || null}) }
 }
+// 轮询与主动刷新可能交错，只接受最新一次请求的结果。
 let loadTurn = 0
 async function load(initial = false) {
   const turn = ++loadTurn
@@ -143,6 +147,7 @@ async function run(job: () => Promise<void>) {
   catch (reason) { error.value = reason instanceof Error ? reason.message : '操作失败，请重试。' }
   finally { busy.value = false }
 }
+// 只有选择替换时才发送新凭据；保留模式不填充已有凭据。
 async function save(name: Name, clear = false) {
   const value = drafts[name]
   await api('system/notifications/' + name, 'PUT', {
@@ -175,6 +180,7 @@ function saveSystem() {
     await load()
   })
 }
+// 测试使用已保存的通道设置，并避免同一通道重复排队测试。
 function test() {
   const name = selected.value
   if (!systemEnabled.value || dirty.value || pendingTest.value || !active(name)) return

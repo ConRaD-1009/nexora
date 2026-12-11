@@ -1,3 +1,5 @@
+//! 管理通知通道、测试投递和持久化投递队列，不将通道接受等同于终端收到。
+
 pub(crate) mod policy;
 
 use crate::db;
@@ -143,6 +145,7 @@ db::mysql_rows::mysql_record!(Delivery {
     created_at,
     failure
 });
+// 概览只返回配置状态及投递结果，不解密或回显发送目标和凭据。
 async fn list(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>> {
     admin(&a, &h).await?;
     let channels: Vec<Channel> = db::query_as(
@@ -180,6 +183,7 @@ async fn preferences(
     tx.commit().await?;
     Ok(done())
 }
+// 保留、替换和清除配置的处理不同，清除或停用后同时更新待发送记录。
 async fn save(
     State(a): State<App>,
     h: HeaderMap,
@@ -277,6 +281,7 @@ async fn retry(State(a): State<App>, h: HeaderMap, Path(id): Path<i64>) -> Resul
 
 pub use policy::Event;
 
+/// 在业务写事务中为订阅通道入队，按通道和操作标识去重。
 pub async fn enqueue(tx: &mut db::Transaction, event: Event, operation: &str) {
     let event = event.name();
     if db::query("INSERT INTO deliveries(channel,operation,event,next_at,created_at) SELECT c.name,?,?,?,? FROM notification_channels c JOIN notification_preferences p ON p.id=1 JOIN notification_event_preferences e ON e.event=? WHERE p.enabled=1 AND e.app_allowed=1 AND e.event_enabled=1 AND c.enabled=1 AND CASE e.event WHEN 'file_saved' THEN c.file_saved WHEN 'auth_granted' THEN c.auth_granted ELSE 0 END=1 AND NOT EXISTS(SELECT 1 FROM deliveries d WHERE d.channel=c.name AND d.operation=?)")
@@ -285,6 +290,7 @@ pub async fn enqueue(tx: &mut db::Transaction, event: Event, operation: &str) {
     }
 }
 
+/// 周期性轮询待发送记录，失败原因以有限类别保存和记录。
 pub async fn worker(a: App, client: reqwest::Client) {
     let mut interval = tokio::time::interval(Duration::from_secs(2));
     loop {
@@ -335,6 +341,7 @@ async fn tick(a: &App, client: &reqwest::Client) -> Result<()> {
     } else {
         "pending"
     };
+    // 发送期间配置可能已改变。只更新仍为待发送的记录，不覆盖已取消状态。
     let changed = db::query("UPDATE deliveries SET status=?,attempts=?,next_at=?,failure=? WHERE id=? AND status='pending'")
         .bind(status).bind(attempt).bind(db::now()+(5_i64<<attempt)).bind(result.err()).bind(id).execute(&a.db).await?.rows_affected();
     if changed == 1 && status != "pending" {
@@ -374,6 +381,7 @@ fn network_failure(error: reqwest::Error) -> &'static str {
     }
 }
 
+// 不向通道传送文件名或账号；成功表示通道接受，不表示终端已接收。
 async fn send(
     client: &reqwest::Client,
     config: Config,

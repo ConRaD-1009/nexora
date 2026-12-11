@@ -1,3 +1,5 @@
+//! 装配 AuthDock 的 OIDC 协议、应用管理和用户个人授权入口。
+
 pub(crate) mod keys;
 mod management;
 mod protocol;
@@ -13,10 +15,12 @@ pub fn routes() -> Router<App> {
     )
 }
 
+/// 将个人授权操作挂到账户入口，与应用管理权限分离。
 pub fn personal_routes() -> Router<App> {
     management::personal_routes()
 }
 
+// 检查 URI 本身的格式与允许范围，不替代协议层对已登记回调地址的精确匹配。
 fn parse_redirect(raw: &str) -> Result<Url> {
     if raw.len() > 2048
         || !raw.is_ascii()

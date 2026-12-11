@@ -1,4 +1,6 @@
 <script setup lang="ts">
+/** 按关键字、级别、来源和时间窗口浏览结构化日志，并按游标加载早期记录。 */
+
 import { computed, nextTick, onMounted, ref } from 'vue'
 import { api, ApiError } from '../api'
 import PageHeader from '../ui/PageHeader.vue'
@@ -49,6 +51,7 @@ const selectedFilters = computed(() => [
 ].filter(Boolean).join(' · '))
 const announcement = computed(() => busy.value === 'more' ? '正在加载更早的日志…' : busy.value ? '正在获取日志…' : rows.value ? '已显示 ' + rows.value.length + ' 条' : '')
 
+// 同一次查询固定时间窗口的起点，加载更早记录时沿用该起点。
 function begin(filters:Filters) {
   const seconds = ranges[filters.range].seconds
   return search({filters:{ ...filters, term:filters.term.trim() }, since:seconds ? Math.floor(Date.now()/1000) - seconds : 0, more:false})
@@ -59,6 +62,7 @@ async function search(request:Search) {
   const before = request.more ? rows.value?.at(-1) : undefined
   if (request.more && !before) return
   const { filters, since } = request
+  // 额外读取一条判断是否有下一页，不把探测记录追加进列表。
   const params = new URLSearchParams({limit:String(pageSize + 1)})
   if (filters.term) params.set('q', filters.term)
   if (filters.level) params.set('level', filters.level)
@@ -96,6 +100,7 @@ async function search(request:Search) {
   } finally {
     busy.value = undefined
   }
+  // 键盘触发加载更多后，将焦点移到第一条新增记录。
   if (firstNew !== undefined) {
     await nextTick()
     document.getElementById('log-message-' + firstNew)?.focus()

@@ -1,4 +1,6 @@
 <script setup lang="ts">
+/** 为每个页面提供可聚焦的主标题、简要说明和可选的主要操作。 */
+
 defineProps<{ title: string; description?: string }>()
 </script>
 

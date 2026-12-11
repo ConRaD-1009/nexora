@@ -1,3 +1,5 @@
+//! 处理实例首装、账户认证、会话和成员管理。应用授权管理与个人授权分开鉴权。
+
 use crate::db;
 pub(crate) mod passkeys;
 use crate::api::*;
@@ -32,6 +34,7 @@ pub fn routes() -> Router<App> {
         .route("/users/{id}", post(manage))
 }
 
+/// 无账户时准备首装码；已有账户时清理残留的首装码文件。
 pub async fn bootstrap(app: &App) -> Result<()> {
     if db::query_scalar::<i64>("SELECT count(*) FROM users")
         .fetch_one(&app.db)
@@ -106,9 +109,11 @@ pub(super) fn set_cookie(app: &App, value: &str, age: i64) -> Result<HeaderMap> 
     Ok(h)
 }
 pub type User = (i64, String, String);
+/// 将 Cookie 中的会话令牌转换为数据库查询使用的摘要。
 pub fn session_digest(h: &HeaderMap) -> Option<String> {
     cookie(h).map(digest)
 }
+/// 只返回未过期且所属账户仍启用的会话，可在业务事务内重复校验。
 pub async fn session<'e>(db: impl Into<db::Executor<'e>>, sid: &str) -> Result<Option<User>> {
     Ok(db::query_as("SELECT u.id,u.name,u.role FROM users u JOIN sessions s ON s.user_id=u.id WHERE s.digest=? AND s.expires>? AND u.active=1")
         .bind(sid).bind(db::now()).fetch_optional(db).await?)
@@ -118,6 +123,7 @@ pub async fn user(app: &App, h: &HeaderMap) -> Result<User> {
         .await?
         .ok_or_else(denied)
 }
+/// 在有效会话的基础上校验管理角色，不信任前端传入的权限。
 pub async fn admin(app: &App, h: &HeaderMap) -> Result<i64> {
     let (id, _, role) = user(app, h).await?;
     if role != "admin" {
@@ -165,6 +171,7 @@ fn busy() -> Error {
         "登录尝试过多，请稍后重试",
     )
 }
+// 将内存密集的 Argon2 移到阻塞线程，并限制并发计算量。
 async fn hash(password: String) -> Result<String> {
     if !(12..=256).contains(&password.len()) {
         return Err(bad("密码需为 12 到 256 字节"));
@@ -208,6 +215,7 @@ async fn enroll(
     }
     let password = hash(input.password).await?;
     let mut tx = a.db.write().await?;
+    // 哈希计算结束后在写事务中重新核对并消费一次性代码，避免同一代码被重复使用。
     let (target,): (Option<i64>,) =
         db::query_as("SELECT user_id FROM enrollment WHERE digest=? AND expires>?")
             .bind(&code)
@@ -304,11 +312,13 @@ async fn login(
     .ok_or_else(denied)?;
     let current = pw.clone();
     check_password(&a, id, pw, input.password).await?;
+    // 告知前端继续第二步验证，不创建仅通过密码验证的会话。
     if secret.is_some() && input.code.is_none() {
         return Ok((HeaderMap::new(), Json(json!({"mfa_required":true}))));
     }
     let mut tx = a.db.write().await?;
     let raw = token();
+    // 再次核对密码摘要和二步验证配置，避免在验证期间更改凭据后仍签发会话。
     if db::query_dialect("INSERT INTO sessions SELECT ?,id,? FROM users WHERE id=? AND active=1 AND password=? AND totp IS ?", "INSERT INTO sessions SELECT ?,id,? FROM users WHERE id=? AND active=1 AND CAST(password AS BINARY)=? AND CAST(totp AS BINARY) <=> ?").bind(digest(&raw)).bind(db::now()+TTL).bind(id).bind(current).bind(&secret).execute(&mut tx).await?.rows_affected()!=1 {return Err(denied());}
     if let Some(secret) = secret {
         let code = input.code.as_deref().ok_or_else(denied)?;
@@ -318,6 +328,7 @@ async fn login(
             &secret,
         )?)
         .map_err(|_| internal())?;
+        // TOTP 时间步不能复用；备用恢复码则在成功验证时删除。
         let used = if let Some(step) = otp_step(&otp(&secret, &input.name)?, code)? {
             db::query("UPDATE users SET last_totp_step=? WHERE id=? AND last_totp_step<?")
                 .bind(step)
@@ -349,7 +360,7 @@ async fn login(
     tx.commit().await?;
     Ok((set_cookie(&a, &raw, TTL)?, done()))
 }
-/// Reserve an attempt before running the password hash, without holding the write lock during Argon2.
+/// 在运行 Argon2 前登记登录尝试，计算哈希时不持有数据库写锁。
 async fn reserve_login_attempt(a: &App, id: i64) -> Result<()> {
     let mut tx = a.db.write().await?;
     let previous: Option<(i64, i64)> =
@@ -469,6 +480,7 @@ async fn revoke(State(a): State<App>, h: HeaderMap) -> Result<(HeaderMap, Json<V
         .await?;
     Ok((set_cookie(&a, "", 0)?, done()))
 }
+// 对外提供会话列表 ID，而不是直接返回数据库中用于认证查找的摘要。
 fn session_id(stored: &str) -> String {
     digest(&format!("nexora-session-view:{stored}"))
 }
@@ -532,6 +544,7 @@ async fn users(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>> {
             .collect::<Vec<_>>()
     )))
 }
+// 同一成员只保留最新的一次性邀请或重置码。
 async fn issue(tx: &mut db::Transaction, id: i64) -> Result<String> {
     let code = token();
     db::query("DELETE FROM enrollment WHERE user_id=?")
@@ -620,6 +633,7 @@ async fn manage(
     };
     let mut tx = a.db.write().await?;
     if db::query("UPDATE users SET active=?,password=NULL,totp=NULL,last_totp_step=-1 WHERE id=? AND role='member'").bind(reset).bind(id).execute(&mut tx).await?.rows_affected()!=1 {return Err(missing());}
+    // 随停用或重置清除原账户的登录材料和授权，使旧登录方式失效。
     for query in [
         "DELETE FROM sessions WHERE user_id=?",
         "DELETE FROM enrollment WHERE user_id=?",

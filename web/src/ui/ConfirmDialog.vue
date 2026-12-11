@@ -1,4 +1,6 @@
 <script setup lang="ts">
+/** 展示需确认操作的对象与后果，处理模态焦点和页面滚动锁。 */
+
 import { nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
 import { setDialogScrollLock } from './dialogScroll'
 
@@ -11,6 +13,7 @@ const cancel = ref<HTMLButtonElement>()
 const id = useId()
 let trigger: HTMLElement | null = null
 
+// 等待模态内容渲染后把焦点交给取消按钮，关闭时尽量回到原触发位置。
 watch(() => props.request, async (request) => {
   if (request) {
     trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null

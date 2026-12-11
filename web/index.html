@@ -6,7 +6,7 @@
     <meta name="referrer" content="no-referrer" />
     <meta name="color-scheme" content="light dark" />
     <script>
-      // Apply the saved appearance before the stylesheet and application load.
+      // 在样式与应用加载前应用已保存的主题，避免首屏闪烁。
       (() => {
         let choice
         try { choice = localStorage.getItem('nexora-theme') } catch {}

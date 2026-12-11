@@ -1,4 +1,6 @@
 <script setup lang="ts">
+/** 显示本人已授权的外部应用；只有个人账户入口提供自助撤销操作。 */
+
 import { onMounted, ref } from 'vue'
 import { api } from '../api'
 import ConfirmDialog from '../ui/ConfirmDialog.vue'

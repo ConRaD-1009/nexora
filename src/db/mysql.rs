@@ -1,3 +1,5 @@
+//! 建立 MySQL 连接池，维护数据库独占租约以及数据库与本地数据目录的绑定。
+
 use super::{MYSQL_MARKER, mysql_rows::Field};
 use sqlx::{
     ConnectOptions, Connection, MySqlConnection, MySqlPool,
@@ -10,9 +12,11 @@ static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/mysql");
 const LOCK_NAME: &str = "CONCAT('nexora:', SHA2(DATABASE(),224))";
 
 #[derive(Clone)]
+/// 用独立连接持有 MySQL 命名锁，连接断开时服务器会释放锁。
 pub struct Lease(Arc<Mutex<MySqlConnection>>);
 
 impl Lease {
+    /// 定期确认独占锁仍属于该连接；无法确认时让服务停止接收新请求。
     pub async fn lost(self) {
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -46,6 +50,7 @@ pub async fn open(
             io::Error::other("NEXORA_DATABASE_URL must name an existing MySQL database").into(),
         );
     }
+    // 未显式配置 TLS 模式时，同时校验数据库证书和主机名。
     if !url
         .query_pairs()
         .any(|(k, _)| matches!(k.as_ref(), "ssl-mode" | "sslmode"))
@@ -97,8 +102,7 @@ pub async fn open(
 }
 
 fn db_error(context: &str, e: &sqlx::Error) -> io::Error {
-    // Do not disclose connection strings, usernames or server-side diagnostics
-    // that may contain credentials.
+    // 只保留操作语境和 SQLSTATE，不回显连接串、用户名或可能含凭据的诊断信息。
     let code = e
         .as_database_error()
         .and_then(sqlx::error::DatabaseError::code);
@@ -108,6 +112,7 @@ fn db_error(context: &str, e: &sqlx::Error) -> io::Error {
     })
 }
 
+// 对照数据库与本地的绑定标识，避免用错误的数据目录读取对象或解密凭据。
 async fn bind_storage(pool: &MySqlPool, dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let marker = dir.join(MYSQL_MARKER);
     let id = match std::fs::read_to_string(&marker) {
@@ -139,7 +144,7 @@ async fn bind_storage(pool: &MySqlPool, dir: &Path) -> Result<(), Box<dyn std::e
         None => {
             let id = crate::api::token();
             let temp = dir.join("mysql-storage-id.tmp");
-            // The main process holds the local instance lock at this point.
+            // 主进程已持有本地实例锁，可以清理上次中断留下的临时标记。
             if temp.try_exists()? {
                 std::fs::remove_file(&temp)?;
             }

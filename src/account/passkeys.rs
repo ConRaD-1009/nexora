@@ -1,3 +1,5 @@
+//! 实现基于 WebAuthn 的通行密钥注册、登录和凭据管理。
+
 use crate::api::*;
 use crate::db;
 use axum::{
@@ -18,11 +20,13 @@ enum Ceremony {
     Register(i64, String, PasskeyRegistration),
     Login(i64, PasskeyAuthentication),
 }
+/// 按实例 Origin 配置的 WebAuthn 校验器，由注册和登录流程共用。
 pub struct Passkeys {
     service: Webauthn,
     pending: std::sync::Mutex<HashMap<String, (Instant, Ceremony)>>,
 }
 impl Passkeys {
+    /// 由实例 Origin 提取依赖方域名，校验只能针对该站点完成的通行密钥操作。
     pub fn new(origin: &url::Url) -> std::io::Result<Self> {
         let host = origin
             .host_str()
@@ -107,6 +111,7 @@ async fn remove(
     }
     Ok(done())
 }
+// 注册挑战关联当前登录账户，浏览器回传凭据后仍需检查挑战所属账户。
 async fn register_start(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>> {
     same_origin(&a, &h)?;
     let (id, name, _) = super::user(&a, &h).await?;
@@ -179,6 +184,7 @@ async fn login_start(
     let id = a.passkeys.add(Ceremony::Login(id, state))?;
     Ok(Json(json!({"id":id,"options":options})))
 }
+// 完成挑战后重新确认账户状态，并持久化本次验证产生的凭据信息。
 async fn login_finish(
     State(a): State<App>,
     h: HeaderMap,

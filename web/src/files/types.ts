@@ -1,3 +1,5 @@
+/** 定义文件条目、容量与目录响应，并提供目录请求和文件大小格式化。 */
+
 import { api } from '../api'
 
 export type Entry = { id: string; parent: string | null; name: string; directory: boolean; bytes: number; published: boolean }

@@ -1,4 +1,6 @@
 <script setup lang="ts">
+/** 管理当前账户的登录方式、通行密钥、会话和个人授权。 */
+
 import { onMounted, ref } from 'vue'
 import { api, ApiError, registerPasskey, supportsPasskeys } from '../api'
 import ConfirmDialog, { type Confirmation } from '../ui/ConfirmDialog.vue'
@@ -53,6 +55,7 @@ async function loadSessions() {
   sessions.value = await api<Session[]>('account/sessions')
 }
 
+// 修改成功后旧会话被撤销，引导用户用新密码重新登录。
 async function changePassword() {
   const detail = newPasswordError(password.value.replacement)
   if (detail) {
@@ -70,6 +73,7 @@ async function changePassword() {
   }
   emit('signed-out', '密码已更新，所有旧会话已撤销。请用新密码登录。')
 }
+// 恢复码只在启用时返回，先展示给用户备份，再更新当前账户状态。
 async function enableMfa() {
   if (!mfa.value) return
   try {
@@ -121,6 +125,7 @@ function askRemoveKey(key: string, index: number) {
   }
 }
 
+// 单个、当前与全部会话的撤销影响不同，确认前向用户说明。
 function askRevoke(session?: Session) {
   confirm.value = {
     title: session ? session.current ? '撤销当前会话？' : '撤销该会话？' : '撤销全部会话？',

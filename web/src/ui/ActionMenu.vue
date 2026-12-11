@@ -1,4 +1,6 @@
 <script setup lang="ts">
+/** 提供行内操作菜单，统一处理外部点击、焦点移出和键盘关闭。 */
+
 import { nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
 import UiIcon from './UiIcon.vue'
 

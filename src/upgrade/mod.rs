@@ -1,3 +1,5 @@
+//! 管理升级配置和检查计划，协调仓库升级、手动上传和后台检查。
+
 mod package;
 mod provider;
 
@@ -18,6 +20,7 @@ use url::Url;
 
 const GITEA_CONTEXT: &str = "nexora-upgrade-gitea-origin";
 
+// 绑定托管平台、仓库和 Gitea 来源，防止更换地址后继续使用旧访问令牌。
 fn token_context(provider: &str, owner: &str, repo: &str, base: Option<&Url>) -> String {
     let gitea_base = if provider == "gitea" {
         base.map_or("", Url::as_str)
@@ -27,6 +30,7 @@ fn token_context(provider: &str, owner: &str, repo: &str, base: Option<&Url>) ->
     format!("nexora-upgrade-token:{provider}:{gitea_base}:{owner}:{repo}")
 }
 
+/// 省略变量时复用已保存的可信地址，显式提供空值时撤销配置。
 pub async fn configure_gitea(pool: &db::Pool, key: &Aes256Gcm) -> io::Result<Option<Url>> {
     let (sealed, provider, owner, repo, token): (
         Option<String>,
@@ -64,8 +68,7 @@ pub async fn configure_gitea(pool: &db::Pool, key: &Aes256Gcm) -> io::Result<Opt
         return Ok(configured);
     }
 
-    // Existing installations sealed a Gitea token against the environment's
-    // normalized address before the address had its own database field.
+    // 旧实例已将令牌与规范化地址绑定，但未单独持久化地址。仅在新地址能解开原令牌时保留它。
     let keep_token = sealed.is_none()
         && configured.is_some()
         && token.as_deref().is_some_and(|value| {
@@ -138,6 +141,7 @@ async fn load(a: &App) -> Result<Stored> {
         .fetch_one(&a.db).await?)
 }
 
+// 比较稳定版的三段数字及 Debian 打包修订号，不按字符串字典序比较。
 fn version(value: &str) -> Option<[u32; 4]> {
     fn integer(n: &str) -> Option<u32> {
         if n.is_empty()
@@ -289,6 +293,7 @@ async fn check(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>> {
     Ok(done())
 }
 
+// 网页升级只对具备安装助手与可信签名配置的已安装实例开放。
 async fn ready() -> Result<String> {
     if let Some(installed) = package::installed().await
         && package::available(&installed).await
@@ -306,6 +311,7 @@ struct Install {
     version: String,
 }
 
+// 安装时重新检查仓库，并与用户确认的版本核对，避免下载到刚发布的其他版本。
 async fn install(
     State(a): State<App>,
     h: HeaderMap,
@@ -344,6 +350,7 @@ async fn upload(State(a): State<App>, h: HeaderMap, body: Body) -> Result<Json<V
     Ok(Json(json!({"queued":true,"version":version})))
 }
 
+/// 按保存的检查计划轮询发布，和手动检查、上传共用升级锁。
 pub async fn worker(a: App) {
     let mut interval = tokio::time::interval(Duration::from_secs(60));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

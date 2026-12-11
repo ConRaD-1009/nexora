@@ -1,4 +1,6 @@
 <script setup lang="ts">
+/** 以分组列表展示设置入口；调用方根据当前角色提供可见条目。 */
+
 import PageHeader from '../ui/PageHeader.vue'
 import UiIcon from '../ui/UiIcon.vue'
 

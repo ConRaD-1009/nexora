@@ -1,3 +1,5 @@
+//! 管理文件树、流式上传、对象存储和分发，将管理员写操作与普通成员读取区分开。
+
 use crate::db;
 use crate::{
     account::{admin, user},
@@ -35,6 +37,7 @@ pub struct Storage {
     pub public_enabled: bool,
 }
 
+/// 统计已提交的文件容量，不将正在上传的预留空间计入已用容量。
 pub async fn storage<'e>(exec: impl Into<db::Executor<'e>>) -> Result<Storage> {
     let (used, quota_mib, public_enabled) = db::query_as(
         "SELECT (SELECT CAST(COALESCE(SUM(bytes),0) AS SIGNED) FROM files),
@@ -79,6 +82,7 @@ pub fn routes() -> Router<App> {
         .route("/api/public/files/{id}", get(public_info))
         .route("/public/files/{id}", get(public))
 }
+/// 启动时清理遗留的上传暂存文件和数据库未引用的文件对象。
 pub async fn clean(app: &App) -> std::io::Result<()> {
     use std::io::Error;
     let staging = app.objects.join("staging");
@@ -116,6 +120,7 @@ pub async fn clean(app: &App) -> std::io::Result<()> {
 fn valid_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
+// 文件名作为元数据处理，不用作磁盘对象路径，并拒绝路径分隔符。
 fn filename(name: &str) -> Result<&str> {
     if name.is_empty()
         || name.len() > 255
@@ -189,6 +194,7 @@ async fn list(State(a): State<App>, h: HeaderMap, Query(q): Query<Folder>) -> Re
         "quota":capacity.quota,"limit":capacity.limit,"public_enabled":enabled}),
     ))
 }
+// 成员只读取实际可分发文件的名称、大小和标识，不返回原目录路径。
 async fn readable(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>> {
     user(&a, &h).await?;
     let files: Vec<(String, String, i64)> = db::query_as(
@@ -248,8 +254,7 @@ impl Drop for Staging {
         let _ = std::fs::remove_file(&self.0);
     }
 }
-// Only the upload holding file_lock can update this reservation. The guard
-// releases it on timeout, cancellation, or once the committing task finishes.
+// 只有持有文件锁的上传任务可以更新占用量，结束时自动释放，包括超时和取消。
 struct Reservation(Arc<AtomicI64>);
 impl Drop for Reservation {
     fn drop(&mut self) {
@@ -313,8 +318,7 @@ async fn upload(
     .await
     .map_err(|_| Error(StatusCode::REQUEST_TIMEOUT, "上传超时"))??;
     drop(file);
-    // Once all bytes have arrived, finish the database and file commit even
-    // if the client disconnects before receiving its response.
+    // 文件接收完毕后独立完成落盘和数据库提交，即使客户端在等待响应时断开。
     tokio::spawn(async move {
         let _guard = guard;
         let _reserved = reserved;
@@ -324,6 +328,7 @@ async fn upload(
     .map_err(|_| internal())?
 }
 
+// 同名文件依靠数据库约束检查。若事务提交失败，移除已移动的对象。
 async fn commit_upload(
     a: App,
     q: New,
@@ -386,7 +391,7 @@ async fn remove(State(a): State<App>, h: HeaderMap, Path(id): Path<String>) -> R
     if ids.is_empty() {
         return Err(missing());
     }
-    // InnoDB enforces the parent foreign key for each deleted row.
+    // InnoDB 会逐条校验父目录外键，因此按深度从子文件向上删除。
     for (id, _) in &ids {
         db::query("DELETE FROM files WHERE id=?")
             .bind(id)
@@ -426,6 +431,7 @@ async fn download(State(a): State<App>, h: HeaderMap, Path(id): Path<String>) ->
 async fn public(State(a): State<App>, Path(id): Path<String>) -> Result<Response> {
     stream(a, id, true).await
 }
+// 公开直链和成员下载依据同一可见性条件，不能凭对象 ID 读取未公开文件。
 async fn file_info(a: &App, id: &str, public: bool) -> Result<(String, i64)> {
     if !valid_id(id) {
         return Err(missing());

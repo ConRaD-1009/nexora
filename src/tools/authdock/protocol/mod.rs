@@ -1,3 +1,5 @@
+//! 注册 OIDC 协议路由并发布实例能力与签名公钥。
+
 mod authorize;
 mod tokens;
 
@@ -29,6 +31,7 @@ pub fn interaction_routes() -> Router<App> {
 async fn discovery(State(a): State<App>) -> Json<Value> {
     Json(metadata(&a.origin))
 }
+/// 基于不可变的 Issuer 生成发现文档，不从请求 Host 推导协议地址。
 pub(super) fn metadata(issuer: &str) -> Value {
     json!({
         "issuer": issuer,
@@ -51,6 +54,7 @@ pub(super) fn metadata(issuer: &str) -> Value {
         "claims_parameter_supported": false
     })
 }
+// 发现端点只返回公开验签材料，不输出私钥或主体标识密钥。
 async fn jwks(State(a): State<App>) -> Json<Value> {
     Json(a.authdock.jwks.clone())
 }

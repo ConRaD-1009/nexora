@@ -1,10 +1,12 @@
-//! Typed queries shared by the two SQLx drivers. Values remain bound parameters.
+//! 为 SQLite 与 MySQL 提供统一的类型化查询接口，运行时值始终通过参数绑定。
+
 use super::{Pool, Transaction, mysql_rows};
 use sqlx::{
     Arguments, Decode, Encode, FromRow, Row, Type, mysql::MySqlArguments, sqlite::SqliteArguments,
 };
 use std::marker::PhantomData;
 
+/// 在连接池上执行独立请求，或在调用方已有的事务中复用连接。
 pub enum Executor<'a> {
     Pool(&'a Pool),
     Transaction(&'a mut Transaction),
@@ -39,6 +41,7 @@ pub fn query_scalar<O>(sql: &str) -> Query<'_, Scalar<O>> {
 pub fn query_as<O>(sql: &str) -> Query<'_, Record<O>> {
     Query::shared(sql)
 }
+/// 在同一操作需要不同 SQL 方言时分别提供语句，参数绑定顺序保持一致。
 pub fn query_dialect<'q>(sqlite: &'q str, mysql: &'q str) -> Query<'q> {
     Query::new(sqlite, mysql)
 }
@@ -62,6 +65,7 @@ impl<'q, M> Query<'q, M> {
         }
     }
 
+    /// 同时准备两种驱动的参数，执行时只使用当前后端对应的一份。
     pub fn bind<T>(mut self, value: T) -> Self
     where
         T: Clone
@@ -83,6 +87,7 @@ impl<'q, M> Query<'q, M> {
     }
 }
 
+/// 统一写操作的受影响行数及新增记录 ID。
 pub struct ResultInfo {
     affected: u64,
     insert_id: Option<i64>,
@@ -168,6 +173,7 @@ where
     }
 }
 
+// 标量和行映射采用相同的后端分发逻辑，避免事务查询与连接池查询出现行为差异。
 macro_rules! fetch {
     ($method:ident, $out:ty) => {
         pub async fn $method<'a>(self, src: impl Into<Executor<'a>>) -> sqlx::Result<$out> {

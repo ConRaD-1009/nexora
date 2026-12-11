@@ -1,3 +1,5 @@
+//! 统一 SQLite 与 MySQL 的连接和事务，保持业务层的数据一致性约束。
+
 mod mysql;
 pub(crate) mod mysql_rows;
 mod query;
@@ -15,17 +17,20 @@ const SQLITE_FILE: &str = "nexora.sqlite3";
 const MYSQL_MARKER: &str = "mysql-storage-id";
 
 #[derive(Clone)]
+/// 当前实例选定的数据库后端，连接失败时不会在两个后端之间静默切换。
 pub enum Pool {
     Sqlite(SqlitePool),
     MySql(MySqlPool),
 }
 
+/// 保存真实 SQLx 事务，使后续查询始终走事务所属的连接。
 pub enum Transaction {
     Sqlite(sqlx::Transaction<'static, sqlx::Sqlite>),
     MySql(sqlx::Transaction<'static, sqlx::MySql>),
 }
 
 impl Pool {
+    /// 初始化配置指定的后端，并在服务开始处理请求前运行对应的迁移。
     pub async fn open(
         data_dir: &Path,
     ) -> Result<(Self, Option<mysql::Lease>), Box<dyn std::error::Error>> {
@@ -67,7 +72,7 @@ impl Pool {
         }
     }
 
-    /// Consistent snapshot for operations involving several reads.
+    /// 在同一只读事务中查询，避免关联数据来自不同快照。
     pub async fn read(&self) -> sqlx::Result<Transaction> {
         Ok(match self {
             Self::Sqlite(pool) => Transaction::Sqlite(pool.begin().await?),
@@ -75,8 +80,7 @@ impl Pool {
         })
     }
 
-    /// Serialize writes and read/modify/write operations alike. MySQL locks the
-    /// instance row before any snapshot reads instead of using SQLite's BEGIN IMMEDIATE.
+    /// 串行处理写入及读取后更新。SQLite 使用立即事务；MySQL 在读取快照前锁定实例行。
     pub async fn write(&self) -> sqlx::Result<Transaction> {
         Ok(match self {
             Self::Sqlite(pool) => Transaction::Sqlite(pool.begin_with("BEGIN IMMEDIATE").await?),
@@ -106,6 +110,7 @@ impl Transaction {
     }
 }
 
+// 主密钥或对象文件表明目录曾在使用，数据库缺失时不能把它当作全新安装。
 fn storage_in_use(dir: &Path) -> io::Result<bool> {
     if dir.join("instance.key").try_exists()? {
         return Ok(true);
@@ -117,7 +122,7 @@ fn storage_in_use(dir: &Path) -> io::Result<bool> {
     }
 }
 
-/// Keep expiry, retry, and JWT times on the service's clock even with a remote database.
+/// 使用服务端时钟计算过期、重试及 JWT 时间，不依赖远程数据库时钟。
 pub fn now() -> i64 {
     std::time::UNIX_EPOCH
         .elapsed()

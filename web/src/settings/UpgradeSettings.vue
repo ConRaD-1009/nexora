@@ -1,4 +1,6 @@
 <script setup lang="ts">
+/** 管理升级来源和检查计划，区分安装请求已提交、服务重启及最终安装结果。 */
+
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { api, ApiError } from '../api'
 import { errorText } from '../account/types'
@@ -43,6 +45,7 @@ const resultLabels = {
 const checkLabels = {available:'有可用升级',current:'未找到更高版本的已签名安装包',failed:'检查失败',install_failed:'找到更高版本，但自动下载或验证失败'}
 let poll = 0
 let downSince = 0
+// 轮询只更新状态；首次读取或保存后才同步表单，避免覆盖正在编辑的来源配置。
 async function load(sync = false) {
   const latest = await api<State>('system/upgrade')
   if (sync || !state.value) {
@@ -101,6 +104,7 @@ function confirmRemote() {
   confirmation.value = {source:'repo',version,title:'安装 ' + version + '？',action:'安装升级',
     detail:'将从已保存的仓库下载签名安装包。安装时服务会短暂中断。'}
 }
+// 仓库与上传最终都只提交安装请求，实际结果由服务端升级状态给出。
 function apply() {
   const request = confirmation.value
   confirmation.value = null
@@ -131,6 +135,7 @@ function apply() {
 }
 onMounted(() => {
   void run('正在获取升级设置…',() => load(true))
+  // 升级期间服务可能短暂断开，轮询恢复后再刷新版本与结果。
   poll = window.setInterval(() => {
     if ((!state.value && !queued.value) || busy.value || document.hidden) return
     void load().catch(() => {

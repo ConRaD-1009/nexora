@@ -1,4 +1,6 @@
 <script setup lang="ts">
+/** 集中维护共享 SVG 图标路径。图标作为装饰，控件名称由调用方提供。 */
+
 defineProps<{ name: string }>()
 const paths: Record<string, string> = {
   home: 'M3 10.5 12 3l9 7.5V21h-6v-6H9v6H3z',

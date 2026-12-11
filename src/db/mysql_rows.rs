@@ -1,14 +1,16 @@
+//! 处理 MySQL 字段的解码差异，为业务记录和元组提供统一的行映射。
+
 use sqlx::{ColumnIndex, Row, ValueRef, mysql::MySqlRow};
 
+/// 解码一个字段，处理 MySQL 对文本与二进制列的不同标记。
 pub trait Field: Sized {
     fn field<I: ColumnIndex<MySqlRow> + Copy>(row: &MySqlRow, index: I) -> sqlx::Result<Self>;
 }
 
 impl Field for String {
     fn field<I: ColumnIndex<MySqlRow> + Copy>(row: &MySqlRow, index: I) -> sqlx::Result<Self> {
-        // Binary collations preserve the byte-exact keys used by SQLite. MySQL
-        // can flag even TEXT columns with these collations as binary in its
-        // metadata, so accept text bytes and validate UTF-8 explicitly.
+        // 二进制排序规则沿用 SQLite 的逐字节比较；MySQL 可能把文本列标记为二进制，
+        // 因此按字节读取，再显式校验 UTF-8。
         let bytes: Vec<u8> = row.try_get(index)?;
         String::from_utf8(bytes).map_err(|error| sqlx::Error::ColumnDecode {
             index: format!("{index:?}"),
@@ -58,6 +60,7 @@ tuples!(A:0,B:1,C:2,D:3,E:4);
 tuples!(A:0,B:1,C:2,D:3,E:4,F:5);
 tuples!(A:0,B:1,C:2,D:3,E:4,F:5,G:6);
 
+// 业务类型为 SQLite 派生行映射，MySQL 映射则复用此处的字段解码规则。
 macro_rules! mysql_record {
     ($name:ident {$($field:ident),+ $(,)?}) => {
         impl $crate::db::mysql_rows::Record for $name {

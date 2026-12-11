@@ -9,20 +9,20 @@
  <linearGradient id="sheen" x1="0" y1="0" x2=".8" y2="1"><stop stop-color="#FFFFFF" stop-opacity=".4"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/></linearGradient>
 </defs>
 
-<!-- outer orbit behind the modules -->
+<!-- 位于主体模块后方的外轨 -->
 <path d="M405 150 C472 170 480 211 438 252" fill="none" stroke="url(#orbit)" stroke-width="17" stroke-linecap="round" opacity=".72"/>
 <path d="M103 257 C40 306 49 348 105 355 C197 371 335 313 426 261" fill="none" stroke="url(#orbit)" stroke-width="17" stroke-linecap="round" opacity=".9"/>
-<!-- four independent curved modules -->
+<!-- 四个独立圆弧模块 -->
 <path d="M99 177 Q99 146 140 128 L222 96 Q263 80 266 125 L266 190 Q266 233 225 248 L99 294 Z" fill="url(#a)"/>
 <path d="M279 157 Q279 125 318 109 L386 81 Q415 70 415 109 L415 198 Q415 230 384 243 L320 261 Q279 274 279 230 Z" fill="url(#b)"/>
 <path d="M104 314 L223 267 Q267 252 267 298 L267 369 Q267 403 234 415 L139 446 Q104 455 104 420 Z" fill="url(#c)"/>
 <path d="M280 301 Q280 279 312 268 L390 244 Q416 235 416 269 L416 357 Q416 393 381 408 L315 436 Q280 449 280 407 Z" fill="url(#d)"/>
-<!-- subtle restrained curved highlights -->
+<!-- 沿曲线分布的淡色高光 -->
 <path d="M107 180 Q125 145 224 110 Q242 104 250 122 C227 165 177 217 101 285 Z" fill="url(#sheen)" opacity=".7"/>
 <path d="M284 157 Q302 124 388 92 Q400 89 405 103 C383 142 348 179 282 214 Z" fill="url(#sheen)" opacity=".4"/>
 <path d="M112 321 Q167 294 235 277 C202 327 152 369 108 400 Z" fill="url(#sheen)" opacity=".48"/>
 <path d="M289 306 Q326 279 401 255 C379 309 332 358 285 393 Z" fill="url(#sheen)" opacity=".4"/>
-<!-- foreground orbit strand, then distinct node -->
+<!-- 前景轨道与独立端点 -->
 <path d="M68 314 C63 352 109 366 159 363 C260 358 360 318 428 262" fill="none" stroke="#FFFFFF" stroke-width="24" stroke-linecap="round" opacity=".94"/>
 <path d="M68 314 C63 352 109 366 159 363 C260 358 360 318 428 262" fill="none" stroke="url(#orbit)" stroke-width="13" stroke-linecap="round" opacity=".95"/>
 <circle cx="427" cy="254" r="22" fill="#FFFFFF"/>

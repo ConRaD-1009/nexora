@@ -1,4 +1,6 @@
 <script setup lang="ts">
+/** 展示批量上传各阶段的进度和结果，并转发取消、重试和清理请求。 */
+
 import { computed, nextTick, ref, watch } from 'vue'
 import StatusBadge from '../ui/StatusBadge.vue'
 import { displaySize } from './types'
@@ -10,6 +12,7 @@ const props = defineProps<{
 defineEmits<{ cancel:[item:Upload]; retry:[item:Upload]; clear:[] }>()
 const errorsOnly = ref(false)
 const title = ref<HTMLElement>()
+// 阶段变化导致操作按钮消失时，把焦点留在原上传条目或队列标题上。
 watch(() => props.items.map(item => item.phase), async () => {
   const active = document.activeElement
   if (!(active instanceof HTMLElement)) return

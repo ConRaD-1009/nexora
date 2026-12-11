@@ -1,5 +1,7 @@
+/* 控制台样式沿用共享设计变量，按组件和响应式场景组织。 */
 @import "./tokens.css";
 
+/* 全局排版、交互状态和键盘可见焦点。 */
 :root {
   font-family: var(--font-ui);
   font-size: var(--font-size);
@@ -54,6 +56,7 @@ small, .muted { color: var(--color-muted); }
 }
 .skip-link:focus { transform: none; }
 
+/* 工作台外框，包括桌面导航、顶栏和独立页面。 */
 .app-shell { display: grid; grid-template-columns: var(--sidebar-width) minmax(0, 1fr); min-height: 100dvh; }
 .desktop-sidebar {
   position: sticky; top: 0; height: 100dvh; overflow: auto;
@@ -219,6 +222,7 @@ input::placeholder { color: var(--color-muted); opacity: 1; }
 .crumbs { margin-bottom: var(--space-4); }
 .edit { background: var(--color-subtle); border-radius: var(--radius-control); padding: var(--space-3); }
 progress { display: block; width: 100%; }
+/* 设置行的标签、校验状态和帮助浮层。 */
 .settings-row {
   display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 5fr); align-items: start; gap: var(--space-3);
   padding: var(--space-2) 0; border-bottom: 1px solid var(--color-line);
@@ -243,6 +247,7 @@ progress { display: block; width: 100%; }
 .field-tip-leave-active { pointer-events: none; transition: opacity var(--motion-popup) var(--motion-exit); }
 .field-tip-enter-from, .field-tip-leave-to { opacity: 0; }
 .field-tooltip::before { content: ""; position: absolute; inset: -5px 0; }
+/* 确认弹层与抽屉共用遮罩和过渡样式。 */
 .overlay {
   color: var(--color-text); background: var(--color-panel); border: 1px solid var(--color-line);
   box-shadow: var(--shadow-overlay); padding: 0;
@@ -435,6 +440,7 @@ html.dialog-scroll-lock { overflow: hidden; }
 .consent-scopes dt { font-weight: 650; }
 .consent-scopes dd { margin: var(--space-1) 0 0; color: var(--color-muted); }
 
+/* 运行状态与审计详情。 */
 .operations-section { margin-bottom: var(--space-4); }
 .operations-section .summary { margin-top: var(--space-3); }
 .operation-filters { display: flex; flex-wrap: wrap; gap: var(--space-3); align-items: end; }
@@ -480,6 +486,7 @@ html.dialog-scroll-lock { overflow: hidden; }
 .settings-fieldset { border: 0; padding-inline: 0; margin-block: 16px; }
 .settings-fieldset legend { font-weight: 600; }
 
+/* 日志查询和结果表格；窄屏按条目呈现同一组字段。 */
 .log-filters {
   display: grid;
   grid-template-columns: minmax(180px, 2fr) repeat(3, minmax(112px, 1fr));
@@ -550,6 +557,7 @@ html.dialog-scroll-lock { overflow: hidden; }
   .log-keyword { grid-column: 1 / -1; }
 }
 
+/* 普通成员文件列表只展示名称、大小和下载入口。 */
 .readonly-file { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: var(--space-3); }
 .readonly-file > .ui-icon { color: var(--color-muted); }
 .readonly-file-name { min-width: 0; overflow-wrap: anywhere; }

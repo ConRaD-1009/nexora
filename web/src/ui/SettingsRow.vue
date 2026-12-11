@@ -1,4 +1,6 @@
 <script setup lang="ts">
+/** 统一设置行标签、说明与校验状态，通过插槽将可访问属性传给具体控件。 */
+
 import { computed, useId } from 'vue'
 import FieldHelp from './FieldHelp.vue'
 

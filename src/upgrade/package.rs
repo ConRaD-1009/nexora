@@ -1,3 +1,5 @@
+//! 校验并暂存 Debian 升级包。安装由独立的系统服务执行。
+
 use super::version;
 use crate::api::*;
 use axum::{body::HttpBody, http::StatusCode};
@@ -22,6 +24,7 @@ fn command(path: &str) -> Command {
     cmd
 }
 
+/// 仅对 Debian 部署读取软件包数据库，源码运行不被视为可在线安装的实例。
 pub async fn installed() -> Option<String> {
     if std::env::current_exe().ok()?.as_path() != Path::new("/usr/lib/nexora-workbench/nexora") {
         return None;
@@ -65,6 +68,7 @@ pub async fn result() -> Option<serde_json::Value> {
     serde_json::from_slice(&data).ok()
 }
 
+/// 暂存一次升级的安装包与签名；未提交退出时清理暂存文件。
 pub struct Upload {
     folder: PathBuf,
     submitted: bool,
@@ -77,8 +81,7 @@ impl Upload {
         }
         let folder = PathBuf::from(INBOX);
         tokio::fs::create_dir_all(&folder).await?;
-        // Only one operation holds the upgrade lock. Replace incomplete uploads
-        // that may be left by abrupt service shutdown before the request marker.
+        // 升级锁保证同时只有一个请求。未提交的旧文件可能是服务中断留下的，可直接清理。
         for name in ["package.deb", "package.sig"] {
             let file = folder.join(name);
             match tokio::fs::remove_file(file).await {
@@ -93,6 +96,7 @@ impl Upload {
         })
     }
 
+    /// 流式写入上传内容，并在读取过程中限制实际接收字节数。
     pub async fn local(&self, signature: &[u8], body: axum::body::Body) -> Result<()> {
         if signature.is_empty() || signature.len() > MAX_SIGNATURE {
             return Err(bad("签名文件为空或超过 4 KiB"));
@@ -149,6 +153,7 @@ impl Upload {
         Ok(())
     }
 
+    /// 验证签名、包名、架构与版本后创建安装请求标记，由安装服务接手。
     pub async fn queue(mut self, installed: &str, expected: Option<&str>) -> Result<String> {
         let signature = self.folder.join("package.sig");
         let deb = self.folder.join("package.deb");

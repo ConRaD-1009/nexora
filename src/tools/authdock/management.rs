@@ -1,3 +1,5 @@
+//! 管理 OIDC 客户端与授权，隔离管理员操作和账户自身的授权操作。
+
 use super::{parse_redirect, protocol::metadata};
 use crate::db;
 use crate::{account, api::*};
@@ -75,6 +77,7 @@ struct Redirects {
     redirect_uris: Vec<String>,
 }
 
+// 修改回调时维护原有主体标识边界，并使仍依赖旧回调配置的授权码和令牌失效。
 async fn update_redirects(
     State(a): State<App>,
     h: HeaderMap,
@@ -126,6 +129,7 @@ struct New {
     confidential: bool,
     redirect_uris: Vec<String>,
 }
+// 机密客户端的密钥只在生成时返回，数据库只保存摘要。
 async fn create(State(a): State<App>, h: HeaderMap, Json(q): Json<New>) -> Result<Json<Value>> {
     same_origin(&a, &h)?;
     account::admin(&a, &h).await?;
@@ -173,6 +177,7 @@ async fn create(State(a): State<App>, h: HeaderMap, Json(q): Json<New>) -> Resul
 struct ClientStatus {
     enabled: bool,
 }
+// 停用客户端时清除其授权与相关令牌，重新启用后不能复用。
 async fn change_status(
     State(a): State<App>,
     h: HeaderMap,
@@ -246,6 +251,7 @@ async fn revoke(
     account::admin(&a, &h).await?;
     remove_grant(&a, &id, user).await
 }
+// 已授权应用只查询当前会话所属账户，不允许由调用方指定其他账户。
 async fn my_grants(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>> {
     let (user, _, _) = account::user(&a, &h).await?;
     let rows:Vec<(String,String,bool)>=db::query_as("SELECT g.client_id,c.name,g.profile FROM authdock_grants g JOIN authdock_clients c ON c.id=g.client_id WHERE g.user_id=? AND c.enabled=1 ORDER BY c.name").bind(user).fetch_all(&a.db).await?;
@@ -253,6 +259,7 @@ async fn my_grants(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>> {
         json!({"grants":rows.into_iter().map(|(id,name,profile)|json!({"id":id,"name":name,"profile":profile})).collect::<Vec<_>>()}),
     ))
 }
+/// 个人账户撤销自己的授权，不需要获得客户端管理权限。
 pub(super) fn personal_routes() -> Router<App> {
     Router::new().route("/authdock-grants/{id}", delete(revoke_own))
 }

@@ -1,3 +1,5 @@
+//! 校验 OIDC 授权请求，处理登录确认和同意，并按已登记地址回调应用。
+
 use super::super::parse_redirect;
 use crate::db;
 use crate::db::Transaction;
@@ -54,6 +56,7 @@ db::mysql_rows::mysql_record!(Pending {
     name
 });
 
+/// 验证客户端和回调地址后再作出授权响应，拒绝请求时也不能跳转到未验证地址。
 pub(super) async fn authorize(
     State(a): State<App>,
     h: HeaderMap,
@@ -158,6 +161,7 @@ pub(super) async fn authorize(
     Ok(Redirect::to(&format!("/oidc/interaction/{id}")))
 }
 
+// 清理过期交互、授权码和访问令牌，避免临时授权状态无限积累。
 async fn purge_expired(tx: &mut Transaction) -> Result<()> {
     db::query("DELETE FROM authdock_requests WHERE expires<=?")
         .bind(db::now())
@@ -212,6 +216,7 @@ pub(super) struct Decision {
     allow: bool,
     user_id: Option<i64>,
 }
+/// 依据当前会话处理授权选择，并在同一事务内消费待确认请求。
 pub(super) async fn decide(
     State(a): State<App>,
     h: HeaderMap,
@@ -226,6 +231,7 @@ pub(super) async fn decide(
     let redirect = if q.allow {
         let sid = account::session_digest(&h).ok_or_else(denied)?;
         let (user, name, _) = account::session(&mut tx, &sid).await?.ok_or_else(denied)?;
+        // 授权页展示的账户必须与提交时的会话一致，避免切换账号后误授权。
         if Some(user) != q.user_id {
             return Err(bad("登录账户已变更，请刷新后确认"));
         }
@@ -297,6 +303,7 @@ pub(super) async fn decide(
         .ok_or_else(internal)?;
     Ok(Json(json!({"redirect":location})))
 }
+// 授权码只持久化摘要，并绑定回调、登录会话以及原请求的 PKCE 挑战。
 async fn issue(tx: &mut Transaction, r: &Pending, user: i64, sid: &str) -> Result<String> {
     let code = crate::api::token();
     db::query("INSERT INTO authdock_codes VALUES(?,?,?,?,?,?,?,?,?)")

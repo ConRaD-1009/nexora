@@ -1,3 +1,5 @@
+//! 启动 Nexora，装配数据库、业务路由与后台任务，并在退出时释放实例资源。
+
 mod account;
 mod api;
 mod db;
@@ -51,6 +53,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let listener = TcpListener::bind(listen).await?;
     create_data_dir(&data_dir)?;
+    // 先锁定数据目录，再打开数据库，防止多个实例同时操作对象文件和本地主密钥。
     let instance_lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -59,6 +62,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     instance_lock.try_lock().map_err(io::Error::other)?;
     let (database, mysql_lease) = db::Pool::open(&data_dir).await?;
 
+    // 既有实例默认复用已保存的 Issuer，避免部署参数省略时破坏 OIDC 与通行密钥绑定。
     let origin = match env::var("NEXORA_ORIGIN") {
         Ok(origin) => origin,
         Err(env::VarError::NotPresent) => tools::authdock::keys::Keys::stored_issuer(&database)
@@ -84,6 +88,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let objects = data_dir.join("objects");
     tokio::fs::create_dir_all(&objects).await?;
+    // 实例已有加密数据时不能自动补建新主密钥，否则旧凭据将无法解密。
     if !data_dir.join("instance.key").try_exists()? && db::query_scalar::<bool>("SELECT EXISTS(SELECT 1 FROM notification_channels) OR EXISTS(SELECT 1 FROM users WHERE totp IS NOT NULL) OR EXISTS(SELECT 1 FROM authdock_signing) OR EXISTS(SELECT 1 FROM upgrade_settings WHERE credential IS NOT NULL OR gitea_base IS NOT NULL)").fetch_one(&database).await? {
         return Err(io::Error::other("Missing instance.key for encrypted data").into());
     }
@@ -128,6 +133,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         None,
     )
     .await;
+    // 动态接口单独装配审计与安全响应头，前端静态资源使用独立路由。
     let dynamic = Router::new()
         .nest("/api/account", account::routes())
         .nest(
@@ -255,6 +261,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let _ = upgrade_worker.await;
     worker.abort();
     let _ = worker.await;
+    // 等待上传提交释放文件锁，再关闭数据库连接，避免中途截断文件落盘。
     let _pending_file_commit = file_lock.lock().await;
     if !lease_lost.load(std::sync::atomic::Ordering::Relaxed) {
         operations::log(
@@ -286,6 +293,7 @@ struct Health {
     version: &'static str,
 }
 
+// 以数据库读取确认就绪，进程能监听 HTTP 不代表数据服务可用。
 async fn healthy(state: &api::App) -> bool {
     db::query_scalar::<i64>("SELECT id FROM instance WHERE id = 1")
         .fetch_one(&state.db)

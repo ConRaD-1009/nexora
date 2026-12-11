@@ -1,3 +1,5 @@
+//! 读取应用设置并由管理员保存。普通成员仅能查看不含运维细节的基础配置。
+
 use crate::{
     account::{admin, user},
     api::*,
@@ -32,6 +34,7 @@ impl Application {
     }
 }
 
+// 读取应用状态时不返回凭据，普通成员也看不到全库用量和投递通道。
 async fn application(
     State(a): State<App>,
     h: HeaderMap,
@@ -79,11 +82,13 @@ async fn save_application(
 ) -> Result<Json<Value>> {
     same_origin(&a, &h)?;
     admin(&a, &h).await?;
+    // 变更 FileDock 配额时与上传串行，防止基于尚未确认的用量保存配额。
     let _file_lock = match (app, &q.storage) {
         (Application::Filedock, Some(_)) => Some(a.file_lock.lock().await),
         (Application::Authdock, Some(_)) => return Err(bad("AuthDock 不使用文件库配额")),
         (_, None) => None,
     };
+    // 将存储设置、通知策略和受影响的队列更新一起提交。
     let mut tx = a.db.write().await?;
     if let Some(storage) = q.storage {
         filedock::update_storage(&mut tx, storage.quota_mib, storage.public_enabled).await?;

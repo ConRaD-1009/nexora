@@ -1,14 +1,18 @@
+/** 维护 FileDock 的串行上传队列、目录解析、传输进度及重试。 */
+
 import { computed, onBeforeUnmount, reactive, ref, shallowReactive } from 'vue'
 import { ApiError } from '../api'
 import { listFiles, newFolder } from './types'
 
 export type Selected = { file: File; path: string }
+// 传输结束进入提交阶段，收到服务端保存确认后才标记为已保存。
 type Phase = 'queued' | 'preparing' | 'sending' | 'committing' | 'saved' | 'cancelled' | 'failed'
 export type Upload = {
   id: number; file?: File; path: string; parent: string | null; size: number
   sent: number; phase: Phase; error: string; controller?: AbortController
 }
 
+// XHR 提供上传进度和中断事件；连接丢失时不猜测服务端是否已落盘。
 function send(file: File, name: string, parent: string | null, task: Upload, signal: AbortSignal) {
   return new Promise<void>((resolve, reject) => {
     if (signal.aborted) return reject(new DOMException('Cancelled', 'AbortError'))
@@ -50,6 +54,7 @@ export function useUploads(afterBatch: () => Promise<void>) {
   let disposed = false
   const directories = new Map<string, string>()
 
+  // 逐层解析上传路径；创建冲突时重新查找，确认同名条目是可复用目录。
   async function targetFolder(parts: string[], parent: string | null, signal: AbortSignal) {
     for (const part of parts) {
       signal.throwIfAborted()
@@ -73,6 +78,7 @@ export function useUploads(afterBatch: () => Promise<void>) {
     return parent
   }
 
+  // 串行处理文件。批次结束先刷新目录，再处理此期间新入队的文件。
   async function process() {
     if (processing.value || disposed) return
     processing.value = true
@@ -117,6 +123,7 @@ export function useUploads(afterBatch: () => Promise<void>) {
     if (items.some(item => item.phase === 'queued')) void process()
   }
 
+  // 仅取消排队、准备与发送阶段，不把已进入提交阶段的请求误标为取消。
   function cancel(task: Upload) {
     if (task.phase === 'queued') {
       task.phase = 'cancelled'
@@ -143,6 +150,7 @@ export function useUploads(afterBatch: () => Promise<void>) {
   return { items, processing, results, enqueue, cancel, retry, clear }
 }
 
+/** 递归保留拖放目录的相对路径；不支持目录读取的浏览器退回普通文件。 */
 export async function droppedFiles(transfer: DataTransfer): Promise<Selected[]> {
   const tasks = Array.from(transfer.items, item => ({ entry: item.webkitGetAsEntry?.(), file: item.getAsFile() }))
   if (!tasks.length) return Array.from(transfer.files, file => ({ file, path:file.name }))

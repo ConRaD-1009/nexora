@@ -1,4 +1,6 @@
 <script setup lang="ts">
+/** 串联首装、成员激活、密码登录、二步验证和通行密钥登录步骤。 */
+
 import { computed, nextTick, ref, watch } from 'vue'
 import { api, ApiError, loginPasskey, supportsPasskeys } from '../api'
 import PageHeader from '../ui/PageHeader.vue'
@@ -41,6 +43,7 @@ async function focusTitle() {
   stepCard.value?.querySelector<HTMLElement>('[data-page-title]')?.focus()
 }
 
+// 步骤切换后清理当前错误及不再适用的校验状态，并移动标题焦点。
 function go(target: Step) {
   step.value = target
   error.value = ''
@@ -76,6 +79,7 @@ async function setupStatus(value: string) {
   return (await api<SetupReply>('account/setup/verify', 'POST', { code: value })).status
 }
 
+// 首装码不可用时停留在校验流程，不继续显示创建管理员表单。
 async function requireNewCode(status: 'expired' | 'invalid') {
   go('verify')
   error.value = status === 'expired'
@@ -142,6 +146,7 @@ async function saveAccount() {
   }
 }
 
+// 密码验证和二步验证分成两个界面步骤，只有建立会话后才通知上层。
 async function signIn() {
   const checkingCode = step.value === 'mfa'
   try {

@@ -1,4 +1,6 @@
 <script setup lang="ts">
+/** 管理 OIDC 客户端、回调与授权，区分服务器配置和尚未保存的表单。 */
+
 import { computed, nextTick, onMounted, ref } from 'vue'
 import { api } from '../api'
 import ConfirmDialog, { type Confirmation } from '../ui/ConfirmDialog.vue'
@@ -40,6 +42,7 @@ const endpoints = computed(() => metadata.value ? [
 ] : [])
 
 async function load() { response.value = await api<Reply>('authdock/clients') }
+// 读取选定客户端的最新详情，并用回调列表的副本初始化编辑草稿。
 async function loadDetail(id: string) {
   detail.value = await api<Detail>('authdock/clients/' + id)
   selected.value = id
@@ -103,6 +106,7 @@ function validate() {
   }
   return true
 }
+// 保存既有客户端的回调和创建客户端分别调用独立接口。
 function submit() {
   if (!validate()) return
   if (creating.value) {
@@ -144,6 +148,7 @@ function toggle() {
     action:'停用应用', run:update,
   }
 }
+// 轮换后只展示这一次生成的密钥，离开详情时清除展示状态。
 function rotate() {
   const client = detail.value
   if (!client) return

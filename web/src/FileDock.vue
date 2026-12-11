@@ -1,4 +1,6 @@
 <script setup lang="ts">
+/** 管理文件库的目录、详情和分发操作，并接入批量上传队列。 */
+
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, ref } from 'vue'
 import { api } from './api'
 import ActionMenu from './ui/ActionMenu.vue'
@@ -45,6 +47,7 @@ let capacityPoll: number | undefined
 function errorText(issue: unknown) {
   return issue instanceof Error ? issue.message : '操作失败。请重试。'
 }
+// 用请求序号屏蔽较早的响应，避免快速切换时旧目录覆盖当前选择。
 async function load(next = path.value) {
   const turn = ++sequence
   const value = await listFiles(next.at(-1)?.id ?? null)
@@ -129,6 +132,7 @@ function showDetails(entry: Entry, mode?: 'rename' | 'move') {
   inputParent.value = entry.parent
   void nextTick(() => detailTitle.value?.focus())
 }
+// 详情关闭后，在可见列表中尽量恢复到原触发按钮。
 async function closeDetails() {
   selectedId.value = ''
   editing.value = undefined
@@ -138,6 +142,7 @@ async function closeDetails() {
   window.scrollTo({ top:listScroll, behavior:'instant' })
   opener = null
 }
+// 移动目录时过滤自身和子目录；服务端仍会校验目标。
 const destinations = computed(() => {
   const current = selected.value
   const folders = listing.value?.folders ?? []
@@ -227,6 +232,7 @@ async function copy(entry: Entry) {
   }
 }
 
+// 持续更新容量摘要；标签页隐藏且没有上传任务时跳过本次请求。
 function startCapacityPolling() {
   capacityPoll = window.setInterval(async () => {
     if (!listing.value || (!processing.value && document.hidden)) return

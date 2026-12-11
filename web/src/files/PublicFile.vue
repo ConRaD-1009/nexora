@@ -1,4 +1,6 @@
 <script setup lang="ts">
+/** 显示公开链接的文件详情，不依赖登录后的工作台导航。 */
+
 import { onMounted, ref } from 'vue'
 import { api } from '../api'
 import AppShell from '../ui/AppShell.vue'

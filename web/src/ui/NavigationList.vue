@@ -1,4 +1,6 @@
 <script setup lang="ts">
+/** 用同一分组数据渲染桌面和窄屏导航，标记当前入口并发出导航事件。 */
+
 import UiIcon from './UiIcon.vue'
 
 export interface NavItem { key: string; label: string; icon?: string }

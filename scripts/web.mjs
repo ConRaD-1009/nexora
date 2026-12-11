@@ -1,3 +1,5 @@
+/** 在项目构建目录隔离安装前端依赖、执行类型检查并生成可部署资源。 */
+
 import { spawnSync } from 'node:child_process'
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { join, relative } from 'node:path'
@@ -14,6 +16,7 @@ const staging = join(root, 'build', 'web')
 const stagedSource = join(staging, 'src')
 const stagedPublic = join(staging, 'public')
 mkdirSync(staging, { recursive: true })
+// 在清理暂存源码之前，确认构建目录及其子路径没有经符号链接指向别处。
 if (relative(staging, realpathSync(staging)) ||
     [stagedSource, stagedPublic].some(path => existsSync(path) && relative(path, realpathSync(path)))) {
   throw new Error('The frontend staging paths must be inside the project build directory.')
@@ -27,6 +30,7 @@ cpSync(join(web, 'src'), stagedSource, { recursive: true })
 rmSync(stagedPublic, { recursive: true, force: true })
 cpSync(join(web, 'public'), stagedPublic, { recursive: true })
 
+// 统一把 npm 缓存保存在项目构建目录，并将子命令失败传递给调用方。
 function npm(args) {
   const options = {
     cwd: staging,

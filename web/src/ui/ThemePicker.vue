@@ -1,4 +1,6 @@
 <script setup lang="ts">
+/** 显示浅色、深色和跟随系统三个主题选项，偏好由主题模块管理。 */
+
 import { setTheme, themePreference } from '../theme'
 import UiIcon from './UiIcon.vue'
 </script>

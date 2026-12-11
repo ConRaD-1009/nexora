@@ -1,3 +1,5 @@
+//! 加载实例级 OIDC 签名材料，生成客户端验签所需的 JWKS 和成对主体标识。
+
 use crate::db;
 use crate::db::Pool;
 use aes_gcm::Aes256Gcm;
@@ -23,12 +25,14 @@ pub struct Keys {
 }
 
 impl Keys {
+    /// 读取首装时确定的 Issuer，供部署参数未显式提供地址时复用。
     pub async fn stored_issuer(db: &Pool) -> sqlx::Result<Option<String>> {
         db::query_scalar("SELECT issuer FROM authdock_signing WHERE id=1")
             .fetch_optional(db)
             .await
     }
 
+    /// 首装生成签名材料，后续启动解密原材料，并拒绝隐式更换 Issuer。
     pub async fn load(db: &Pool, key: &Aes256Gcm, issuer: &str) -> io::Result<Self> {
         let row: Option<(String, String, String)> =
             db::query_as("SELECT issuer,private_key,subject_key FROM authdock_signing WHERE id=1")
@@ -89,6 +93,7 @@ impl Keys {
         })
     }
 
+    /// 以回调主机和账户 ID 生成稳定主体标识，减少不同应用之间关联账号的可能。
     pub fn subject(&self, sector: &str, user: i64) -> crate::api::Result<String> {
         let mut signer = Signer::new(MessageDigest::sha256(), &self.subject_key)
             .map_err(|_| crate::api::internal())?;
@@ -102,6 +107,7 @@ impl Keys {
         Ok(URL_SAFE_NO_PAD.encode(signer.sign_to_vec().map_err(|_| crate::api::internal())?))
     }
 
+    /// 用当前 RSA 私钥签发包含密钥标识的 RS256 JWT。
     pub fn sign(&self, claims: &impl Serialize) -> crate::api::Result<String> {
         use crate::api::internal;
         let head = json!({"typ":"JWT","alg":"RS256","kid":self.kid});
