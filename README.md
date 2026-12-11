@@ -8,3 +8,5 @@ Nexora 是一个自托管工具工作台，由 Rust 服务提供 Web 控制台�
 - **系统通知**通过 Bark、HTTPS Webhook 和 SMTP 投递文件上传和应用授权事件。
 
 [查看项目文档](docs/README.md)
+
+WebUI 设计基线和组件约定见 [Nexora 设计系统](design-system/nexora/MASTER.md)。

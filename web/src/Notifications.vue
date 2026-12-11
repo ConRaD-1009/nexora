@@ -1,96 +1,300 @@
 <script setup lang="ts">
-import {onMounted,onUnmounted,reactive,ref} from 'vue'
-import {api} from './api'
-const names = ['bark','webhook','smtp'] as const
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { api } from './api'
+import ConfirmDialog, { type Confirmation } from './ui/ConfirmDialog.vue'
+import DataList from './ui/DataList.vue'
+import FieldHelp from './ui/FieldHelp.vue'
+import SettingsRow from './ui/SettingsRow.vue'
+import StatusBadge from './ui/StatusBadge.vue'
+import TaskFeedback from './ui/TaskFeedback.vue'
+
+const names = ['bark', 'webhook', 'smtp'] as const
 type Name = typeof names[number]
-type Channel = {name:Name;enabled:boolean;file_saved:boolean;auth_granted:boolean}
-type Delivery = {id:number;channel:Name;test:boolean;status:string;attempts:number;next_at:number;event:string}
-const labels = {bark:'Bark',webhook:'HTTPS Webhook',smtp:'SMTP'}
-const descriptions:Record<string,string> = {pending:'待发送',accepted:'通道已接受',failed:'失败',cancelled:'已取消'}
-function blank() {return {enabled:false,file_saved:false,auth_granted:false,replace:false,url:'',token:'',device_key:'',host:'',port:465,username:'',password:'',from:'',to:''}}
-const form = reactive({bark:blank(),webhook:blank(),smtp:blank()})
+type SecretMode = 'keep' | 'replace' | 'clear'
+type Channel = { name:Name; enabled:boolean; file_saved:boolean; auth_granted:boolean }
+type Delivery = {
+  id:number; channel:Name; test:boolean; event:'file_saved' | 'auth_granted'
+  status:'pending' | 'accepted' | 'failed' | 'cancelled'; attempts:number; created_at:number|null; failure:string|null
+}
+const labels = { bark:'Bark', webhook:'HTTPS Webhook', smtp:'SMTP' }
+const statusLabels = { pending:'待发送', accepted:'通道已接受', failed:'失败', cancelled:'已取消' }
+const tones = { accepted:'success', failed:'error', pending:'warning', cancelled:'neutral' } as const
+const failures: Record<string, string> = {
+  config:'通道配置不可用。请重新检查目标和凭据。',
+  timeout:'等待通道响应超时。请检查连接后再试。',
+  network:'未能连接到通道。请检查目标和网络。',
+  response:'通道返回了不接受此通知的响应。请检查接收方配置。',
+  smtp:'SMTP 连接、TLS 或投递未被接受。请检查通道配置。',
+}
+const timerFormat = new Intl.DateTimeFormat('zh-CN', {dateStyle:'short', timeStyle:'short'})
+const selected = ref<Name>('bark')
+function blank() {
+  return { enabled:false, file_saved:false, auth_granted:false, mode:'keep' as SecretMode, url:'', token:'', device_key:'', host:'', port:465, username:'', password:'', from:'', to:'' }
+}
+type InputField = 'url' | 'device_key' | 'token' | 'host' | 'port' | 'username' | 'password' | 'from' | 'to'
+const fields = computed<{ key:InputField; label:string; help:string; hint?:string; type?:string }[]>(() => selected.value === 'smtp' ? [
+  {key:'host',label:'SMTP 主机',help:'邮件服务提供商给出的服务器主机名。',hint:'只填主机名，不含协议或路径。'},
+  {key:'port',label:'端口',help:'按邮件服务给出的端口填写。',hint:'465 使用隐式 TLS，其他端口要求 STARTTLS。',type:'number'},
+  {key:'from',label:'发件人邮箱',help:'邮件服务器允许发信的地址。',type:'email'},
+  {key:'to',label:'收件人邮箱',help:'接收 Nexora 通知的地址。',type:'email'},
+] : [{
+  key:'url', label:selected.value === 'bark' ? 'Bark 推送地址' : 'Webhook 地址',
+  hint:selected.value === 'bark' ? '请输入 https:// 开头的推送地址（/push）。' : '请输入 https:// 开头的地址。',
+  help:selected.value === 'bark' ? '填入 Bark 服务接收推送的地址。' : '填入接收事件的 HTTPS 地址。Nexora 不跟随重定向。',
+  type:'password',
+}])
+const secretFields = computed<{ key:InputField; label:string; help:string; type?:string }[]>(() =>
+  selected.value === 'bark' ? [{key:'device_key',label:'Bark 设备密钥',help:'由 Bark 应用为目标设备生成。',type:'password'}]
+    : selected.value === 'webhook' ? [{key:'token',label:'Bearer 令牌（可选）',help:'当接收端要求身份验证时填写，不含 Bearer 前缀。',type:'password'}]
+      : [{key:'username',label:'SMTP 用户名',help:'需要身份验证时填写。'},
+         {key:'password',label:'SMTP 密码',help:'邮件服务要求使用应用专用密码时，填写该密码。',type:'password'}])
+
+const drafts = reactive({ bark:blank(), webhook:blank(), smtp:blank() })
+const form = computed(() => drafts[selected.value])
+const fieldErrors = ref<Partial<Record<InputField | 'mode', string>>>({})
 const channels = ref<Channel[]>([])
 const deliveries = ref<Delivery[]>([])
-const error=ref('')
-const message=ref('')
-const busy=ref(false)
-let refresh:number|undefined
-async function load(sync=false) {
-  const data = await api<{channels:Channel[];deliveries:Delivery[]}>('system/notifications')
-  channels.value=data.channels; deliveries.value=data.deliveries
-  if(sync) for (const name of names) {
-    const saved=channels.value.find(c=>c.name===name)
-    Object.assign(form[name],blank(),{enabled:saved?.enabled||false,file_saved:saved?.file_saved||false,auth_granted:saved?.auth_granted||false})
+const error = ref('')
+const message = ref('')
+const busy = ref(false)
+const loaded = ref(false)
+const confirmation = ref<(Confirmation & { name:Name }) | null>(null)
+const channel = computed(() => channels.value.find(item => item.name === selected.value))
+const dirty = computed(() => form.value.mode !== 'keep' ||
+  form.value.enabled !== Boolean(channel.value?.enabled) ||
+  form.value.file_saved !== Boolean(channel.value?.file_saved) ||
+  form.value.auth_granted !== Boolean(channel.value?.auth_granted))
+const pendingTest = computed(() => deliveries.value.some(item => item.channel === selected.value && item.test && item.status === 'pending'))
+const lastTest = computed(() => deliveries.value.find(item => item.channel === selected.value && item.test))
+const testSummary = computed(() => lastTest.value?.status === 'accepted'
+  ? labels[selected.value] + ' 已接受测试通知' : lastTest.value?.status === 'pending'
+    ? '测试待发送。' : lastTest.value?.status === 'failed' ? '测试发送失败。查看最近投递了解原因。' : '')
+const active = (name: Name) => channels.value.some(item => item.name === name && item.enabled)
+function enterToggle(event: KeyboardEvent) {
+  if (event.currentTarget instanceof HTMLInputElement && !event.currentTarget.disabled) event.currentTarget.click()
+}
+function syncDraft(name: Name) {
+  const saved = channels.value.find(c => c.name === name)
+  Object.assign(drafts[name], blank(), { enabled:!!saved?.enabled, file_saved:!!saved?.file_saved, auth_granted:!!saved?.auth_granted })
+}
+function choose(name: Name) {
+  selected.value = name
+  fieldErrors.value = {}
+  message.value = ''
+  error.value = ''
+}
+function shiftTab(event: KeyboardEvent) {
+  const index = names.indexOf(selected.value)
+  const next = event.key === 'Home' ? 0 : event.key === 'End' ? 2
+    : ['ArrowRight','ArrowDown'].includes(event.key) ? (index + 1) % names.length
+      : ['ArrowLeft','ArrowUp'].includes(event.key) ? (index - 1 + names.length) % names.length : -1
+  if (next < 0) return
+  event.preventDefault()
+  choose(names[next])
+  void nextTick(() => document.getElementById('notification-tab-' + names[next])?.focus())
+}
+function validate() {
+  const result: Partial<Record<InputField | 'mode', string>> = {}
+  const value = form.value
+  if (value.mode === 'keep' && !channel.value) result.mode = '尚未配置发送目标和凭据，请选择替换并填写。'
+  if (value.mode === 'replace' && selected.value !== 'smtp') {
+    try {
+      const target = new URL(value.url.trim())
+      if (target.protocol !== 'https:' || target.username || target.password || target.hash) throw Error()
+      if (selected.value === 'bark' && !target.pathname.endsWith('/push')) result.url = 'Bark 推送地址必须以 /push 结尾。'
+    } catch { result.url = '请输入有效的 HTTPS 地址，不含用户名、密码或片段。' }
+    if (selected.value === 'bark' && (!value.device_key || value.device_key.length > 256 || /\s/.test(value.device_key))) result.device_key = '请输入有效的设备密钥，不含空白。'
   }
+  if (value.mode === 'replace' && selected.value === 'smtp') {
+    if (!/^[a-z\d.-]+$/i.test(value.host.trim())) result.host = '请输入有效的主机名。'
+    if (!Number.isInteger(value.port) || value.port < 1 || value.port > 65535) result.port = '请输入 1 到 65535 之间的整数。'
+    for (const key of ['from','to'] as const) if (!/^[^\s@<>]+@[^\s@<>]+$/.test(value[key].trim())) result[key] = '请输入有效的邮箱地址。'
+  }
+  fieldErrors.value = result
+  if (Object.keys(result).length) {
+    void nextTick(() => document.querySelector<HTMLElement>('.notification-panel [aria-invalid="true"]')?.focus())
+    return false
+  }
+  return true
 }
-async function run(job:()=>Promise<void>) {
-  if(busy.value)return
-  busy.value=true;error.value='';message.value=''
-  try {await job()} catch(e) {error.value=(e as Error).message} finally {busy.value=false}
+function config(name: Name) {
+  const f = drafts[name]
+  return name === 'smtp'
+    ? { kind:name, host:f.host.trim(), port:f.port, username:f.username, password:f.password, from:f.from.trim(), to:f.to.trim() }
+    : { kind:name, url:f.url.trim(), ...(name === 'bark' ? {device_key:f.device_key} : {token:f.token || null}) }
 }
-async function save(name:Name,clear=false) {
-  if(clear&&!confirm('清除该通道的配置并取消待发送投递？'))return
-  const f=form[name]
-  const config=clear||!f.replace ? undefined : name==='smtp'
-    ? {kind:name,host:f.host,port:f.port,username:f.username,password:f.password,from:f.from,to:f.to}
-    : {kind:name,url:f.url,...(name==='webhook' ? {token:f.token||null} : {device_key:f.device_key})}
-  await api('system/notifications/'+name,'PUT',{enabled:!clear&&f.enabled,file_saved:!clear&&f.file_saved,auth_granted:!clear&&f.auth_granted,clear,config})
+let loadTurn = 0
+async function load(initial = false) {
+  const turn = ++loadTurn
+  const data = await api<{channels:Channel[]; deliveries:Delivery[]}>('system/notifications')
+  if (turn !== loadTurn) return
+  channels.value = data.channels
+  deliveries.value = data.deliveries
+  if (initial) { names.forEach(syncDraft); loaded.value = true }
+}
+async function run(job: () => Promise<void>) {
+  if (busy.value) return
+  busy.value = true
+  error.value = ''
+  message.value = ''
+  try { await job() }
+  catch (reason) { error.value = reason instanceof Error ? reason.message : '操作失败，请重试。' }
+  finally { busy.value = false }
+}
+async function save(name: Name, clear = false) {
+  const value = drafts[name]
+  await api('system/notifications/' + name, 'PUT', {
+    enabled:!clear && value.enabled, file_saved:!clear && value.file_saved, auth_granted:!clear && value.auth_granted,
+    clear, config:!clear && value.mode === 'replace' ? config(name) : undefined,
+  })
   await load()
-  Object.assign(f,blank(),{enabled:!clear&&f.enabled,file_saved:!clear&&f.file_saved,auth_granted:!clear&&f.auth_granted})
-  message.value=clear ? '配置已清除。' : '设置已保存。'
+  syncDraft(name)
+  message.value = clear ? '配置已清除，通道已停用。' : '设置已保存。'
 }
-async function test(name:Name) {
-  await api('system/notifications/'+name+'/test','POST')
-  await load()
-  message.value='测试已入队，请查看投递记录。'
+function submit() {
+  if (!dirty.value || busy.value || !validate()) return
+  const name = selected.value
+  if (form.value.mode === 'clear') {
+    confirmation.value = {name,title:`清除 ${labels[name]} 配置？`,detail:'发送目标与凭据将清除，通道停用，待发送的投递将取消。',action:'清除配置'}
+  } else void run(() => save(name))
 }
-onMounted(()=>{void run(()=>load(true));refresh=window.setInterval(()=>{if(!busy.value)void load().catch(()=>{})},5000)})
-onUnmounted(()=>window.clearInterval(refresh))
+function confirmClear() {
+  const prompt = confirmation.value
+  confirmation.value = null
+  if (prompt) void run(() => save(prompt.name, true))
+}
+function test() {
+  const name = selected.value
+  if (dirty.value || pendingTest.value || !active(name)) return
+  void run(async () => {
+    await api('system/notifications/' + name + '/test', 'POST')
+    message.value = '测试通知已入队。'
+    await load()
+  })
+}
+function retry(item: Delivery) {
+  if (item.status !== 'failed' || !active(item.channel)) return
+  void run(async () => {
+    await api('system/notifications/deliveries/' + item.id + '/retry', 'POST')
+    await load()
+    message.value = '已重新加入投递队列。'
+  })
+}
+const eventLabel = (item: Delivery) => item.test ? '测试通知' : item.event === 'auth_granted' ? 'AuthDock 交互式授权成功' : 'FileDock 文件保存成功'
+let refresh: number | undefined
+onMounted(() => {
+  void run(async () => {
+    await load(true)
+    const id = new URLSearchParams(location.search).get('delivery')
+    if (id && /^\d+$/.test(id)) {
+      await nextTick()
+      const record = document.getElementById('notification-delivery-' + id)
+      record?.focus()
+      record?.querySelector('details')?.setAttribute('open', '')
+    }
+  })
+  refresh = window.setInterval(() => { if (!busy.value && loaded.value && !document.hidden) void load().catch(() => {}) }, 3000)
+})
+onUnmounted(() => window.clearInterval(refresh))
 </script>
 
 <template>
   <div class="stack">
-    <p v-if="error" class="error" role="alert">{{ error }}</p><p v-if="message" class="message" role="status">{{ message }}</p>
-    <section v-for="name in names" :key="name" class="panel">
-      <div class="split"><h2>{{ labels[name] }}</h2><small>{{ channels.some(c=>c.name===name) ? '已配置' : '未配置' }}</small></div>
-      <form @submit.prevent="run(()=>save(name))">
-        <div class="actions">
-          <label class="check"><input v-model="form[name].enabled" type="checkbox" />启用通道</label>
-          <label class="check"><input v-model="form[name].file_saved" type="checkbox" />FileDock 文件保存成功</label>
-          <label class="check"><input v-model="form[name].auth_granted" type="checkbox" />AuthDock 交互式授权成功</label>
-          <label class="check"><input v-model="form[name].replace" type="checkbox" />输入或替换配置</label>
-        </div>
-        <template v-if="form[name].replace">
-          <template v-if="name==='smtp'">
-            <label>SMTP 主机<input v-model="form[name].host" required placeholder="smtp.example.com" /></label>
-            <label>端口（465 为隐式 TLS，其他端口要求 STARTTLS）<input v-model.number="form[name].port" required type="number" min="1" max="65535" /></label>
-            <label>SMTP 用户名<input v-model="form[name].username" autocomplete="off" /></label>
-            <label>SMTP 密码<input v-model="form[name].password" type="password" autocomplete="new-password" /></label>
-            <label>发件人<input v-model="form[name].from" type="email" required /></label>
-            <label>收件人<input v-model="form[name].to" type="email" required /></label>
-          </template>
-          <template v-else>
-            <label>{{ name==='bark' ? 'Bark HTTPS 推送地址（/push）' : 'Webhook HTTPS 地址' }}<input v-model="form[name].url" type="password" autocomplete="new-password" required /></label>
-            <label v-if="name==='bark'">Bark 设备密钥<input v-model="form[name].device_key" type="password" autocomplete="new-password" required /></label>
-            <label v-if="name==='webhook'">Bearer 令牌（可选）<input v-model="form[name].token" type="password" autocomplete="new-password" /></label>
-          </template>
-        </template>
-        <div class="actions">
-          <button class="primary" :disabled="busy">保存</button>
-          <button type="button" :disabled="busy || !channels.some(c=>c.name===name && c.enabled)" @click="run(()=>test(name))">测试发送</button>
-          <button type="button" class="danger" :disabled="busy || !channels.some(c=>c.name===name)" @click="run(()=>save(name,true))">清除配置</button>
-        </div>
-      </form>
+    <TaskFeedback :message="error" tone="error" />
+    <TaskFeedback :message="message" tone="info" />
+    <section v-if="!loaded" class="panel">
+      <p>{{ busy ? '正在获取通知设置…' : '无法获取通知设置。' }}</p>
+      <button v-if="!busy" type="button" @click="run(() => load(true))">重新获取通知设置</button>
     </section>
-    <section class="panel">
-      <h2>最近投递</h2><p>通道接受不代表设备或邮箱已经收到。</p>
-      <button :disabled="busy" @click="run(()=>load())">刷新记录</button>
-      <p v-if="!deliveries.length">还没有投递记录。</p>
-      <ul class="rows"><li v-for="d in deliveries" :key="d.id">
-        <strong>{{labels[d.channel]}} · {{d.test ? '测试' : d.event==='auth_granted' ? '应用授权' : '文件保存'}}</strong>
-        <span>{{ descriptions[d.status] ?? d.status }} · 尝试 {{d.attempts}} 次</span>
-        <button v-if="d.status==='failed'" :disabled="busy || !channels.some(c=>c.name===d.channel&&c.enabled)" @click="run(async()=>{await api('system/notifications/deliveries/'+d.id+'/retry','POST');await load()})">重试</button>
-      </li></ul>
-    </section>
+    <template v-else>
+      <div class="notification-tabs" role="tablist" aria-label="通知通道" @keydown="shiftTab">
+        <button v-for="name in names" :id="'notification-tab-' + name" :key="name" type="button"
+          role="tab" :aria-selected="name === selected" :aria-controls="'notification-panel-' + name"
+          :tabindex="name === selected ? 0 : -1" @click="choose(name)">
+          <strong>{{ labels[name] }}</strong>
+          <StatusBadge :tone="active(name) ? 'success' : 'neutral'">{{ active(name) ? '已启用' : '未启用' }}</StatusBadge>
+        </button>
+      </div>
+      <section :id="'notification-panel-' + selected" class="panel notification-panel"
+        role="tabpanel" :aria-labelledby="'notification-tab-' + selected">
+        <h2>{{ labels[selected] }} 配置</h2>
+        <form :key="selected" novalidate @submit.prevent="submit">
+          <SettingsRow label="启用通道" help="开启后，通道按已保存的配置接收所选事件。">
+            <template #default="{ id }"><div class="check"><input :id="id" v-model="form.enabled" type="checkbox" @keydown.enter.prevent="enterToggle" /></div></template>
+          </SettingsRow>
+          <SettingsRow label="发送目标" help="目标和凭据一起加密保存，普通概览不会回显。">
+            <template #default="{ id }">
+              <div :id="id" class="notification-value"><StatusBadge :tone="channel ? 'success' : 'neutral'">{{ channel ? '已配置' : '未配置' }}</StatusBadge></div>
+            </template>
+          </SettingsRow>
+          <SettingsRow label="凭据处理" :error="fieldErrors.mode">
+            <template #default="{ id, describedBy, invalid }">
+              <fieldset :id="id" :aria-describedby="describedBy" class="credential-options">
+                <legend class="sr-only">发送目标及凭据</legend>
+                <label v-for="option in [{id:'keep',label:'保留现有'},{id:'replace',label:'替换'},{id:'clear',label:'清除'}]" :key="option.id" class="check">
+                  <input v-model="form.mode" type="radio" @keydown.enter.prevent="enterToggle" :value="option.id" :disabled="option.id === 'clear' && !channel"
+                    :aria-invalid="option.id === 'keep' && invalid ? 'true' : undefined" @change="fieldErrors = {}" />{{ option.label }}
+                </label>
+                <FieldHelp label="了解替换凭据" text="保存后，新投递会使用新凭据。保留现有凭据可直接修改其他设置。" />
+              </fieldset>
+              <p v-if="form.mode === 'clear'" class="field-hint">清除配置后，通道将停用，待发送的投递将取消。</p>
+            </template>
+          </SettingsRow>
+          <template v-if="form.mode === 'replace'">
+            <SettingsRow v-for="field in [...fields, ...secretFields]" :key="field.key"
+              :label="field.label" :help="field.help" :hint="'hint' in field ? String(field.hint || '') : undefined" :error="fieldErrors[field.key]">
+              <template #default="{ id, describedBy, invalid }">
+                <input :id="id" v-model="form[field.key]" :type="field.type ?? 'text'" :aria-describedby="describedBy"
+                  :aria-invalid="invalid ? 'true' : undefined" :autocomplete="field.type === 'password' ? 'new-password' : 'off'"
+                  @input="delete fieldErrors[field.key]" />
+              </template>
+            </SettingsRow>
+          </template>
+          <SettingsRow label="事件来源" help="选择哪些操作会触发此通道。可同时选择两项。">
+            <template #default="{ id }">
+              <label class="check"><input :id="id" v-model="form.file_saved" type="checkbox" @keydown.enter.prevent="enterToggle" aria-label="FileDock 文件保存成功" />FileDock 文件保存成功</label>
+              <label class="check"><input v-model="form.auth_granted" type="checkbox" @keydown.enter.prevent="enterToggle" />AuthDock 交互式授权成功</label>
+            </template>
+          </SettingsRow>
+          <div class="notification-save">
+            <div class="actions">
+              <button type="submit" class="primary" :disabled="busy || !dirty">保存更改</button>
+              <button type="button" :disabled="busy || dirty || !channel?.enabled || pendingTest" @click="test">测试发送</button>
+              <FieldHelp label="了解测试发送" text="使用已保存的设置发送一条测试通知。通道接受后，设备或邮箱仍可能延迟收到。" />
+            </div>
+            <p v-if="dirty" class="field-hint">请先保存更改，再测试这组配置。</p>
+            <p v-else-if="!channel?.enabled" class="field-hint">请先配置并启用此通道。</p>
+            <p v-else-if="pendingTest" class="field-hint">已有测试通知待发送。</p>
+            <p v-if="testSummary" class="field-hint" role="status">{{ testSummary }}</p>
+          </div>
+        </form>
+      </section>
+
+      <section class="panel notification-records">
+        <div class="split">
+          <div><h2>最近投递</h2><p class="muted">通道已接受不代表设备或邮箱已收到。</p></div>
+          <button type="button" :disabled="busy" @click="run(() => load())">刷新记录</button>
+        </div>
+        <div v-if="deliveries.length" class="delivery-grid delivery-labels" aria-hidden="true"><span>时间</span><span>通道</span><span>事件</span><span>状态</span><span>操作</span></div>
+        <DataList label="最近投递" :empty="!deliveries.length" empty-text="还没有投递记录。">
+          <li v-for="item in deliveries" :id="'notification-delivery-' + item.id" :key="item.id" tabindex="-1" class="delivery-grid">
+            <time v-if="item.created_at" :datetime="new Date(item.created_at * 1000).toISOString()">{{ timerFormat.format(new Date(item.created_at * 1000)) }}</time>
+            <small v-else>未记录时间</small>
+            <strong>{{ labels[item.channel] }}</strong>
+            <span>{{ eventLabel(item) }}</span>
+            <StatusBadge :tone="tones[item.status]">{{ statusLabels[item.status] }}</StatusBadge>
+            <div class="delivery-actions actions">
+              <button v-if="item.status === 'failed' && active(item.channel)" type="button" :disabled="busy" @click="retry(item)">重试</button>
+            </div>
+            <details v-if="item.status === 'failed'" class="delivery-detail">
+              <summary>查看失败原因</summary>
+              <p>{{ failures[item.failure || ''] || '通道未接受该通知。检查网络和通道设置后再试。' }}</p>
+              <p v-if="!item.test && item.event === 'file_saved'">文件已保存。此条通知发送失败，不影响文件。</p>
+            </details>
+          </li>
+        </DataList>
+      </section>
+    </template>
   </div>
+  <ConfirmDialog :request="confirmation" @confirm="confirmClear" @dismiss="confirmation = null" />
 </template>

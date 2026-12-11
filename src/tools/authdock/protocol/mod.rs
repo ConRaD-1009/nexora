@@ -27,8 +27,10 @@ pub fn interaction_routes() -> Router<App> {
     )
 }
 async fn discovery(State(a): State<App>) -> Json<Value> {
-    let issuer = &a.origin;
-    Json(json!({
+    Json(metadata(&a.origin))
+}
+pub(super) fn metadata(issuer: &str) -> Value {
+    json!({
         "issuer": issuer,
         "authorization_endpoint": format!("{issuer}/oidc/authorize"),
         "token_endpoint": format!("{issuer}/oidc/token"),
@@ -47,7 +49,7 @@ async fn discovery(State(a): State<App>) -> Json<Value> {
         "request_parameter_supported": false,
         "request_uri_parameter_supported": false,
         "claims_parameter_supported": false
-    }))
+    })
 }
 async fn jwks(State(a): State<App>) -> Json<Value> {
     Json(a.authdock.jwks.clone())

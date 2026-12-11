@@ -10,7 +10,14 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    },
+};
+
 use tokio::io::AsyncWriteExt;
 use tokio_util::io::ReaderStream;
 
@@ -21,8 +28,10 @@ pub fn routes() -> Router<App> {
     Router::new()
         .route("/api/files", get(list).post(directory))
         .route("/api/files/upload", post(upload))
+        .route("/api/files/capacity", get(capacity_detail))
         .route("/api/files/settings", post(settings))
         .route("/api/files/{id}", get(download).patch(edit).delete(remove))
+        .route("/api/public/files/{id}", get(public_info))
         .route("/public/files/{id}", get(public))
 }
 pub async fn clean(app: &App) -> std::io::Result<()> {
@@ -126,15 +135,37 @@ async fn list(State(a): State<App>, h: HeaderMap, Query(q): Query<Folder>) -> Re
     let folders: Vec<Entry> = db::query_as("SELECT * FROM files WHERE directory=1 ORDER BY name")
         .fetch_all(&a.db)
         .await?;
-    let used: i64 = db::query_scalar("SELECT CAST(COALESCE(SUM(bytes),0) AS SIGNED) FROM files")
-        .fetch_one(&a.db)
-        .await?;
+    let capacity = capacity(&a).await?;
     let enabled: bool = db::query_scalar("SELECT public_enabled FROM file_settings WHERE id=1")
         .fetch_one(&a.db)
         .await?;
     Ok(Json(
-        json!({"entries":entries,"folders":folders,"used":used,"quota":QUOTA,"limit":LIMIT,"public_enabled":enabled}),
+        json!({"entries":entries,"folders":folders,"used":capacity.used,"pending":capacity.pending,
+        "quota":capacity.quota,"limit":capacity.limit,"public_enabled":enabled}),
     ))
+}
+#[derive(Serialize)]
+struct Capacity {
+    used: i64,
+    pending: i64,
+    quota: i64,
+    limit: i64,
+}
+async fn capacity(a: &App) -> Result<Capacity> {
+    let pending = a.pending_upload.load(Ordering::Relaxed);
+    let used: i64 = db::query_scalar("SELECT CAST(COALESCE(SUM(bytes),0) AS SIGNED) FROM files")
+        .fetch_one(&a.db)
+        .await?;
+    Ok(Capacity {
+        used,
+        pending,
+        quota: QUOTA,
+        limit: LIMIT,
+    })
+}
+async fn capacity_detail(State(a): State<App>, h: HeaderMap) -> Result<Json<Capacity>> {
+    admin(&a, &h).await?;
+    Ok(Json(capacity(&a).await?))
 }
 async fn directory(State(a): State<App>, h: HeaderMap, Json(q): Json<New>) -> Result<Json<Value>> {
     same_origin(&a, &h)?;
@@ -156,6 +187,15 @@ impl Drop for Staging {
         let _ = std::fs::remove_file(&self.0);
     }
 }
+// Only the upload holding file_lock can update this reservation. The guard
+// releases it on timeout, cancellation, or once the committing task finishes.
+struct Reservation(Arc<AtomicI64>);
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
+}
+
 async fn upload(
     State(a): State<App>,
     h: HeaderMap,
@@ -172,16 +212,20 @@ async fn upload(
         .await?;
     let allowance = LIMIT.min(QUOTA - used);
     let id = token();
-    if h.get(header::CONTENT_LENGTH)
+    let content_length = h
+        .get(header::CONTENT_LENGTH)
         .and_then(|n| n.to_str().ok())
-        .and_then(|n| n.parse::<u64>().ok())
-        .is_some_and(|n| n > allowance.max(0) as u64)
-    {
-        return Err(Error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "超过单文件限制或文件库容量",
-        ));
+        .and_then(|n| n.parse::<u64>().ok());
+    if content_length.is_some_and(|n| n > LIMIT as u64) {
+        return Err(Error(StatusCode::PAYLOAD_TOO_LARGE, "超过单文件上限"));
     }
+    if content_length.is_some_and(|n| n > allowance.max(0) as u64) {
+        return Err(Error(StatusCode::PAYLOAD_TOO_LARGE, "文件库剩余容量不足"));
+    }
+    let reserved = Reservation(a.pending_upload.clone());
+    reserved
+        .0
+        .store(content_length.unwrap_or(0) as i64, Ordering::Relaxed);
     let path = a.objects.join("staging").join(format!("{id}.part"));
     let mut file = tokio::fs::File::from_std(std::fs::File::create_new(&path)?);
     let stage = Staging(path);
@@ -194,12 +238,13 @@ async fn upload(
         {
             if let Ok(bytes) = frame.map_err(|_| bad("上传已中断"))?.into_data() {
                 size += bytes.len() as i64;
-                if size > allowance {
-                    return Err(Error(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        "超过单文件限制或文件库容量",
-                    ));
+                if size > LIMIT {
+                    return Err(Error(StatusCode::PAYLOAD_TOO_LARGE, "超过单文件上限"));
                 }
+                if size > allowance {
+                    return Err(Error(StatusCode::PAYLOAD_TOO_LARGE, "文件库剩余容量不足"));
+                }
+                reserved.0.fetch_max(size, Ordering::Relaxed);
                 file.write_all(&bytes).await?;
             }
         }
@@ -213,6 +258,7 @@ async fn upload(
     // if the client disconnects before receiving its response.
     tokio::spawn(async move {
         let _guard = guard;
+        let _reserved = reserved;
         commit_upload(a, q, id, stage, size).await
     })
     .await
@@ -262,6 +308,13 @@ async fn edit(
     if let Some(target)=&q.parent && db::query_scalar::<bool>("WITH RECURSIVE descendants(id) AS (SELECT id FROM files WHERE id=? UNION ALL SELECT f.id FROM files f JOIN descendants d ON d.id=f.parent) SELECT EXISTS(SELECT 1 FROM descendants WHERE id=?)").bind(&id).bind(target).fetch_one(&a.db).await? {
         return Err(bad("不能移动到自身或其子目录"));
     }
+    if q.published == Some(true)
+        && !db::query_scalar::<bool>("SELECT public_enabled FROM file_settings WHERE id=1")
+            .fetch_one(&a.db)
+            .await?
+    {
+        return Err(bad("请先开启公开分发"));
+    }
     if db::query("UPDATE files SET name=?,parent=?,published=CASE WHEN directory=0 THEN coalesce(?,published) ELSE 0 END WHERE id=?").bind(filename(&q.name)?).bind(q.parent).bind(q.published).bind(id).execute(&a.db).await?.rows_affected()!=1 {return Err(missing());}
     Ok(done())
 }
@@ -300,6 +353,7 @@ async fn settings(
 ) -> Result<Json<Value>> {
     same_origin(&a, &h)?;
     admin(&a, &h).await?;
+    let _lock = a.file_lock.lock().await;
     db::query("UPDATE file_settings SET public_enabled=? WHERE id=1")
         .bind(q.public_enabled)
         .execute(&a.db)
@@ -313,12 +367,30 @@ async fn download(State(a): State<App>, h: HeaderMap, Path(id): Path<String>) ->
 async fn public(State(a): State<App>, Path(id): Path<String>) -> Result<Response> {
     stream(a, id, true).await
 }
-async fn stream(a: App, id: String, public: bool) -> Result<Response> {
-    if !valid_id(&id) {
+async fn file_info(a: &App, id: &str, public: bool) -> Result<(String, i64)> {
+    if !valid_id(id) {
         return Err(missing());
     }
-    let (name,size):(String,i64)=db::query_as("SELECT name,bytes FROM files WHERE id=? AND directory=0 AND (NOT ? OR (published=1 AND (SELECT public_enabled FROM file_settings WHERE id=1)=1))").bind(&id).bind(public).fetch_optional(&a.db).await?.ok_or_else(missing)?;
-    let file = tokio::fs::File::open(a.objects.join(id)).await?;
+    db::query_as("SELECT name,bytes FROM files WHERE id=? AND directory=0 AND (NOT ? OR (published=1 AND (SELECT public_enabled FROM file_settings WHERE id=1)=1))").bind(id).bind(public).fetch_optional(&a.db).await?.ok_or_else(missing)
+}
+async fn public_info(State(a): State<App>, Path(id): Path<String>) -> Result<Json<Value>> {
+    let (name, size) = file_info(&a, &id, true).await?;
+    if !tokio::fs::metadata(a.objects.join(&id))
+        .await
+        .is_ok_and(|value| value.is_file())
+    {
+        return Err(missing());
+    }
+    Ok(Json(json!({"name":name,"bytes":size})))
+}
+async fn stream(a: App, id: String, public: bool) -> Result<Response> {
+    let (name, size) = file_info(&a, &id, public).await?;
+    let opened = tokio::fs::File::open(a.objects.join(id)).await;
+    let file = if public {
+        opened.map_err(|_| missing())?
+    } else {
+        opened?
+    };
     let encoded: String = url::form_urlencoded::byte_serialize(name.as_bytes())
         .collect::<String>()
         .replace('+', "%20");

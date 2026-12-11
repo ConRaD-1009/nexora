@@ -1,4 +1,4 @@
-use super::parse_redirect;
+use super::{parse_redirect, protocol::metadata};
 use crate::db;
 use crate::{account, api::*};
 use axum::{
@@ -14,7 +14,10 @@ use std::collections::BTreeSet;
 pub fn routes() -> Router<App> {
     Router::new()
         .route("/clients", get(clients).post(create))
-        .route("/clients/{id}", post(change_status))
+        .route(
+            "/clients/{id}",
+            get(detail).post(change_status).patch(update_redirects),
+        )
         .route("/clients/{id}/rotate", post(rotate))
         .route("/clients/{id}/grants", get(grants))
         .route("/clients/{id}/grants/{user}", delete(revoke))
@@ -42,11 +45,81 @@ async fn clients(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>> {
         db::query_as("SELECT client_id,uri FROM authdock_redirects ORDER BY uri")
             .fetch_all(&a.db)
             .await?;
-    Ok(Json(json!({"clients":rows.into_iter().map(|c| {
+    Ok(Json(
+        json!({"metadata":metadata(&a.origin),"clients":rows.into_iter().map(|c| {
         let uris:Vec<_>=redirects.iter().filter(|(id,_)|id==&c.id).map(|(_,uri)|uri).collect();
         json!({"id":c.id,"name":c.name,"confidential":c.confidential,"enabled":c.enabled,"redirect_uris":uris})
-    }).collect::<Vec<_>>()})))
+    }).collect::<Vec<_>>()}),
+    ))
 }
+async fn detail(State(a): State<App>, h: HeaderMap, Path(id): Path<String>) -> Result<Json<Value>> {
+    account::admin(&a, &h).await?;
+    let client: Client=db::query_as("SELECT id,name,secret_digest IS NOT NULL AS confidential,enabled FROM authdock_clients WHERE id=?").bind(&id).fetch_optional(&a.db).await?.ok_or_else(missing)?;
+    let uris: Vec<String> =
+        db::query_scalar("SELECT uri FROM authdock_redirects WHERE client_id=? ORDER BY uri")
+            .bind(&id)
+            .fetch_all(&a.db)
+            .await?;
+    let users: Vec<(i64,String,bool,Option<i64>)> = db::query_as(
+        "SELECT g.user_id,u.name,g.profile,g.granted_at FROM authdock_grants g JOIN users u ON u.id=g.user_id WHERE g.client_id=? ORDER BY u.name"
+    ).bind(&id).fetch_all(&a.db).await?;
+    Ok(Json(
+        json!({"id":client.id,"name":client.name,"enabled":client.enabled,"confidential":client.confidential,"redirect_uris":uris,
+            "grants":users.into_iter().map(|(user, name, profile, at)| json!({"id":user,"account":name,"scope":if profile {"openid profile"} else {"openid"},"granted_at":at})).collect::<Vec<_>>()
+        }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct Redirects {
+    redirect_uris: Vec<String>,
+}
+
+async fn update_redirects(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(q): Json<Redirects>,
+) -> Result<Json<Value>> {
+    same_origin(&a, &h)?;
+    account::admin(&a, &h).await?;
+    if !(1..=16).contains(&q.redirect_uris.len()) {
+        return Err(bad("请填写 1 至 16 个回调地址"));
+    }
+    let mut tx = a.db.write().await?;
+    let sector: String = db::query_scalar("SELECT sector FROM authdock_clients WHERE id=?")
+        .bind(&id)
+        .fetch_optional(&mut tx)
+        .await?
+        .ok_or_else(missing)?;
+    let mut addresses = BTreeSet::new();
+    for uri in q.redirect_uris {
+        if parse_redirect(&uri)?.host_str() != Some(sector.as_str()) {
+            return Err(bad("回调必须沿用注册时的主机名"));
+        }
+        if !addresses.insert(uri) {
+            return Err(bad("回调地址不能重复"));
+        }
+    }
+    for statement in [
+        "DELETE FROM authdock_requests WHERE client_id=?",
+        "DELETE FROM authdock_codes WHERE client_id=?",
+        "DELETE FROM authdock_access WHERE client_id=?",
+        "DELETE FROM authdock_redirects WHERE client_id=?",
+    ] {
+        db::query(statement).bind(&id).execute(&mut tx).await?;
+    }
+    for uri in addresses {
+        db::query("INSERT INTO authdock_redirects(client_id,uri) VALUES(?,?)")
+            .bind(&id)
+            .bind(uri)
+            .execute(&mut tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(done())
+}
+
 #[derive(Deserialize)]
 struct New {
     name: String,

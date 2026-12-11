@@ -2,6 +2,7 @@ mod account;
 mod api;
 mod db;
 mod notifications;
+mod operations;
 mod secrets;
 mod tools;
 
@@ -82,10 +83,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let state = api::App {
         db: database.clone(),
         origin,
+        listen_addr: listener.local_addr()?.to_string(),
+        data_dir: std::path::absolute(&data_dir)?,
+        web_dir: std::path::absolute(&web_dir)?,
         secure: parsed.scheme() == "https",
         objects,
         setup_file: data_dir.join("setup-code"),
         file_lock: Default::default(),
+        pending_upload: Default::default(),
         key: key.into(),
         authdock: authdock.into(),
         passkeys: account::passkeys::Passkeys::new(&parsed)?.into(),
@@ -101,9 +106,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .build()?;
     let worker = tokio::spawn(notifications::worker(state.clone(), client));
     let file_lock = state.file_lock.clone();
+    operations::log(
+        &state,
+        "info",
+        "service",
+        "Nexora 已启动",
+        "数据库迁移与工作台准备完成。",
+        None,
+    )
+    .await;
     let dynamic = Router::new()
         .nest("/api/account", account::routes())
-        .nest("/api/system", notifications::routes())
+        .nest(
+            "/api/system",
+            notifications::routes().merge(operations::routes()),
+        )
         .merge(tools::filedock::routes())
         .merge(tools::authdock::routes())
         .route(
@@ -111,6 +128,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
             get_service(ServeFile::new(index.clone())),
         )
         .route("/api/health", get(health))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            operations::record_request,
+        ))
         .layer(axum::middleware::map_response(
             |mut res: axum::response::Response| async move {
                 use axum::http::{HeaderValue, header};
@@ -129,10 +150,41 @@ async fn main() -> Result<(), Box<dyn Error>> {
         ));
     let app = Router::new()
         .merge(dynamic)
-        .route("/", get_service(ServeFile::new(index)))
+        .route("/", get_service(ServeFile::new(index.clone())))
+        .route("/account", get_service(ServeFile::new(index.clone())))
+        .route(
+            "/tools/filedock",
+            get_service(ServeFile::new(index.clone())),
+        )
+        .route(
+            "/tools/authdock",
+            get_service(ServeFile::new(index.clone())),
+        )
+        .route(
+            "/settings/notifications",
+            get_service(ServeFile::new(index.clone())),
+        )
+        .route(
+            "/settings/users",
+            get_service(ServeFile::new(index.clone())),
+        )
+        .route(
+            "/settings/runtime",
+            get_service(ServeFile::new(index.clone())),
+        )
+        .route(
+            "/settings/audit",
+            get_service(ServeFile::new(index.clone())),
+        )
+        .route("/settings/logs", get_service(ServeFile::new(index.clone())))
+        .route(
+            "/settings/backup",
+            get_service(ServeFile::new(index.clone())),
+        )
+        .route("/share/files/{id}", get_service(ServeFile::new(index)))
         .nest_service("/assets", ServeDir::new(web_dir.join("assets")))
         .nest_service("/icons", ServeDir::new(web_dir.join("icons")))
-        .with_state(state);
+        .with_state(state.clone());
 
     tracing::info!(address = %listener.local_addr()?, version = env!("CARGO_PKG_VERSION"), "Nexora started");
     let lease_watch = mysql_lease.clone();
@@ -169,6 +221,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
     worker.abort();
     let _ = worker.await;
     let _pending_file_commit = file_lock.lock().await;
+    if !lease_lost.load(std::sync::atomic::Ordering::Relaxed) {
+        operations::log(
+            &state,
+            "info",
+            "service",
+            "Nexora 已停止",
+            "监听已关闭，正在释放数据库。",
+            None,
+        )
+        .await;
+    }
     database.close().await;
     drop(mysql_lease);
     if lease_lost.load(std::sync::atomic::Ordering::Relaxed) {
@@ -188,11 +251,15 @@ struct Health {
     version: &'static str,
 }
 
-async fn health(State(state): State<api::App>) -> (StatusCode, Json<Health>) {
-    let ready = db::query_scalar::<i64>("SELECT id FROM instance WHERE id = 1")
+async fn healthy(state: &api::App) -> bool {
+    db::query_scalar::<i64>("SELECT id FROM instance WHERE id = 1")
         .fetch_one(&state.db)
         .await
-        .is_ok();
+        .is_ok()
+}
+
+async fn health(State(state): State<api::App>) -> (StatusCode, Json<Health>) {
+    let ready = healthy(&state).await;
     let (code, status) = if ready {
         (StatusCode::OK, "ok")
     } else {

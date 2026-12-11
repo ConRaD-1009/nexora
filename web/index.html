@@ -3,6 +3,17 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      // Apply the saved appearance before the stylesheet and application load.
+      (() => {
+        let choice
+        try { choice = localStorage.getItem('nexora-theme') } catch {}
+        document.documentElement.dataset.theme = choice === 'light' || choice === 'dark'
+          ? choice : (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+      })()
+    </script>
     <link rel="icon" href="/icons/favicon.svg" type="image/svg+xml" />
     <link rel="alternate icon" href="/icons/favicon.ico" />
     <link rel="apple-touch-icon" href="/icons/nexora-180x180.png" />

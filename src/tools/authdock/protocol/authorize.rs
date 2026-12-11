@@ -222,26 +222,44 @@ pub(super) async fn decide(
     let mut tx = a.db.write().await?;
     let request = pending(&mut tx, &id).await?;
     let target = parse_redirect(&request.redirect_uri)?;
+    let mut actor = None;
     let redirect = if q.allow {
         let sid = account::session_digest(&h).ok_or_else(denied)?;
-        let (user, _, _) = account::session(&mut tx, &sid).await?.ok_or_else(denied)?;
+        let (user, name, _) = account::session(&mut tx, &sid).await?.ok_or_else(denied)?;
         if Some(user) != q.user_id {
             return Err(bad("登录账户已变更，请刷新后确认"));
         }
-        let updated = db::query("UPDATE authdock_grants SET profile=CASE WHEN ? THEN 1 ELSE profile END WHERE client_id=? AND user_id=?")
-            .bind(request.profile).bind(&request.client_id).bind(user).execute(&mut tx).await?;
-        if updated.rows_affected() == 0 {
-            db::query("INSERT INTO authdock_grants VALUES(?,?,?)")
-                .bind(&request.client_id)
-                .bind(user)
-                .bind(request.profile)
-                .execute(&mut tx)
-                .await?;
+        actor = Some(name);
+        let prior: bool = db::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM authdock_grants WHERE client_id=? AND user_id=?)",
+        )
+        .bind(&request.client_id)
+        .bind(user)
+        .fetch_one(&mut tx)
+        .await?;
+        if prior {
+            db::query("UPDATE authdock_grants SET profile=CASE WHEN ? THEN 1 ELSE profile END,granted_at=? WHERE client_id=? AND user_id=?")
+                .bind(request.profile).bind(db::now()).bind(&request.client_id).bind(user).execute(&mut tx).await?;
+        } else {
+            db::query(
+                "INSERT INTO authdock_grants(client_id,user_id,profile,granted_at) VALUES(?,?,?,?)",
+            )
+            .bind(&request.client_id)
+            .bind(user)
+            .bind(request.profile)
+            .bind(db::now())
+            .execute(&mut tx)
+            .await?;
         }
         let code = issue(&mut tx, &request, user, &sid).await?;
         notifications::enqueue(&mut tx, Event::AuthGranted, &digest(&id)).await;
         callback(&a, target, "code", &code, request.state.as_deref())
     } else {
+        if let Some(sid) = account::session_digest(&h) {
+            actor = account::session(&mut tx, &sid)
+                .await?
+                .map(|(_, name, _)| name);
+        }
         callback(
             &a,
             target,
@@ -255,6 +273,21 @@ pub(super) async fn decide(
         .execute(&mut tx)
         .await?;
     tx.commit().await?;
+    if let Some(actor) = actor {
+        crate::operations::audit(
+            &a,
+            &actor,
+            if q.allow {
+                "同意应用授权"
+            } else {
+                "拒绝应用授权"
+            },
+            &request.name,
+            "success",
+            "用户已在授权页作出选择。",
+        )
+        .await;
+    }
     use axum::response::IntoResponse;
     let response = redirect.into_response();
     let location = response

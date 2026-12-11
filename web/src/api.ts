@@ -1,3 +1,9 @@
+export class ApiError extends Error {
+  constructor(public status: number, message: string) {
+    super(message)
+  }
+}
+
 export async function api<T = unknown>(path: string, method = 'GET', data?: unknown): Promise<T> {
   const raw = data instanceof File
   const response = await fetch('/api/' + path, {
@@ -7,7 +13,7 @@ export async function api<T = unknown>(path: string, method = 'GET', data?: unkn
   })
   if (!response.ok) {
     const detail = await response.json().catch(() => ({}))
-    throw new Error(detail.error || `请求失败（${response.status}）`)
+    throw new ApiError(response.status, detail.error || `请求失败（${response.status}）`)
   }
   return response.json() as Promise<T>
 }
@@ -17,9 +23,14 @@ interface Ceremony {
   options: { publicKey: Record<string, unknown> }
 }
 
+export const supportsPasskeys = () => window.isSecureContext
+  && typeof window.PublicKeyCredential?.parseRequestOptionsFromJSON === 'function'
+  && typeof window.PublicKeyCredential?.parseCreationOptionsFromJSON === 'function'
+  && typeof navigator.credentials?.get === 'function'
+
 async function passkey(path: string, create: boolean, name?: string) {
+  if (!supportsPasskeys()) throw new Error('此浏览器或访问地址不支持通行密钥，请使用 HTTPS 或本机地址。')
   const {id, options} = await api<Ceremony>('account/passkeys/' + path, 'POST', name ? { name } : undefined)
-  if (!window.PublicKeyCredential) throw new Error('此浏览器或访问地址不支持通行密钥，请使用 HTTPS 或本机地址。')
   const credential = create
     ? await navigator.credentials.create({publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(options.publicKey as unknown as PublicKeyCredentialCreationOptionsJSON)})
     : await navigator.credentials.get({publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(options.publicKey as unknown as PublicKeyCredentialRequestOptionsJSON)})

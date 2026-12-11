@@ -1,0 +1,85 @@
+:root {
+  color-scheme: light;
+  --font-ui: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  --font-size: 15px;
+  --line-height: 1.55;
+  --heading-size: 24px;
+  --radius-control: 8px;
+  --radius-panel: 12px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --target: 44px;
+  --sidebar-width: 224px;
+  --topbar-height: 64px;
+  --motion-feedback: 120ms;
+  --motion-popup: 160ms;
+  --motion-drawer: 200ms;
+  --motion-enter: ease-out;
+  --motion-exit: ease-in;
+  --motion-shift: 8px;
+  --color-background: #f6f8fa;
+  --color-panel: #ffffff;
+  --color-subtle: #eef2f5;
+  --color-text: #18252c;
+  --color-muted: #475569;
+  --color-line: #dce3e8;
+  --color-control: #7b8895;
+  --color-primary: #0f766e;
+  --color-primary-hover: #115e59;
+  --color-on-primary: #ffffff;
+  --color-selected: #e7f4f1;
+  --color-focus: #0f766e;
+  --color-danger: #a12638;
+  --color-on-danger: #ffffff;
+  --color-danger-bg: #fff0f2;
+  --color-success: #216347;
+  --color-success-bg: #e8f5ee;
+  --color-warning: #835211;
+  --color-warning-bg: #fff4dc;
+  --color-info: #25567a;
+  --color-info-bg: #edf5fc;
+  --color-tip: #18252c;
+  --color-on-tip: #ffffff;
+  --color-backdrop: rgb(10 23 28 / 45%);
+  --shadow-overlay: 0 8px 28px rgb(12 31 37 / 18%);
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --color-background: #141b1f;
+  --color-panel: #1c272d;
+  --color-subtle: #25333b;
+  --color-text: #ebf1f4;
+  --color-muted: #b6c3cf;
+  --color-line: #3c4b55;
+  --color-control: #8395a1;
+  --color-primary: #75d6c7;
+  --color-primary-hover: #a1e5da;
+  --color-on-primary: #102824;
+  --color-selected: #253e3d;
+  --color-focus: #75d6c7;
+  --color-danger: #ffb0ba;
+  --color-on-danger: #38191f;
+  --color-danger-bg: #452a32;
+  --color-success: #9ce3b6;
+  --color-success-bg: #233c31;
+  --color-warning: #f1d093;
+  --color-warning-bg: #3b3425;
+  --color-info: #a6d4f7;
+  --color-info-bg: #253847;
+  --color-tip: #ebf1f4;
+  --color-on-tip: #18252c;
+  --color-backdrop: rgb(0 0 0 / 62%);
+  --shadow-overlay: 0 8px 28px rgb(0 0 0 / 40%);
+}
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --motion-feedback: 0ms;
+    --motion-popup: 0ms;
+    --motion-drawer: 0ms;
+    --motion-shift: 0px;
+  }
+}

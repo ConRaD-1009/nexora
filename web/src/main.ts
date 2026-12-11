@@ -1,6 +1,7 @@
 import { createApp } from 'vue'
 import App from './App.vue'
-import OidcInteraction from './OidcInteraction.vue'
+import ConsentPage from './authdock/ConsentPage.vue'
+import PublicFile from './files/PublicFile.vue'
 import './style.css'
 
-createApp(location.pathname.startsWith('/oidc/interaction/') ? OidcInteraction : App).mount('#app')
+createApp(/^\/oidc\/interaction\/[^/]+$/.test(location.pathname) ? ConsentPage : /^\/share\/files\/[^/]+$/.test(location.pathname) ? PublicFile : App).mount('#app')

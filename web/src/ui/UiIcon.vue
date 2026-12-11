@@ -1,0 +1,33 @@
+<script setup lang="ts">
+defineProps<{ name: string }>()
+const paths: Record<string, string> = {
+  home: 'M3 10.5 12 3l9 7.5V21h-6v-6H9v6H3z',
+  folder: 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
+  settings: 'M4 7h16M4 12h16M4 17h16M8 5v4m8 1v4m-6 1v4',
+  sun: 'M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5m-3 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0z',
+  moon: 'M20.5 15.3A9 9 0 0 1 8.7 3.5 9 9 0 1 0 20.5 15.3z',
+  display: 'M4 5h16a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zm8 12v4m-4 0h8',
+  user: 'M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2m12-14a4 4 0 1 1-8 0 4 4 0 0 1 8 0z',
+  file: 'M6 3h8l4 4v14H6zM14 3v5h4M9 13h6m-6 4h6',
+  more: 'M5 12h.01m6.99 0h.01m6.99 0h.01',
+  upload: 'M12 15V4m-5 5 5-5 5 5M4 15v5h16v-5',
+  down: 'm6 9 6 6 6-6',
+  menu: 'M4 6h16M4 12h16M4 18h16',
+  close: 'm6 6 12 12M18 6 6 18',
+  arrow: 'M4 12h15m-6-6 6 6-6 6',
+  chevron: 'm9 6 6 6-6 6',
+  pulse: 'M3 12h4l3-7 4 14 3-7h4',
+  check: 'm5 12 4 4L19 6',
+  info: 'M12 11v5m0-8h.01M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0z',
+  question: 'M9.1 9a3 3 0 0 1 5.8 1c0 1.5-1.7 2.1-2.5 3.2M12 17h.01M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0z',
+  alert: 'M12 8v5m0 3h.01M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0z',
+  logout: 'M10 5H5v14h5m4-10 3 3-3 3m-5-3h11',
+}
+</script>
+
+<template>
+  <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+    stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path :d="paths[name] ?? paths.info" />
+  </svg>
+</template>

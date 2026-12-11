@@ -1,137 +1,361 @@
 <script setup lang="ts">
-import {computed, onMounted, ref} from 'vue'
-import {api} from './api'
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue'
+import { api } from './api'
+import ActionMenu from './ui/ActionMenu.vue'
+import ConfirmDialog, { type Confirmation } from './ui/ConfirmDialog.vue'
+import DataList from './ui/DataList.vue'
+import PageHeader from './ui/PageHeader.vue'
+import StatusBadge from './ui/StatusBadge.vue'
+import TaskFeedback from './ui/TaskFeedback.vue'
+import UiIcon from './ui/UiIcon.vue'
+import UploadQueue from './files/UploadQueue.vue'
+import { displaySize, listFiles, newFolder, type Capacity, type Entry, type Listing } from './files/types'
+import { droppedFiles, useUploads, type Selected } from './files/useUploads'
 
-type Entry = {id:string; parent:string|null; name:string; directory:boolean; bytes:number; published:boolean}
-type Listing = {entries:Entry[];folders:Entry[];used:number;quota:number;limit:number;public_enabled:boolean}
-const status = ref<Listing>()
-const parents = ref<Entry[]>([])
-const parent = computed(() => parents.value.at(-1)?.id || null)
-const query = computed(() => parent.value ? '?parent='+encodeURIComponent(parent.value) : '')
+const listing = ref<Listing>()
+const capacity = ref<Capacity>()
+const path = ref<Entry[]>([])
+const parent = computed(() => path.value.at(-1)?.id ?? null)
 const folder = ref('')
+const creating = ref(false)
+const dragging = ref(false)
 const busy = ref(false)
 const error = ref('')
-const notes = ref<string[]>([])
-const edit = ref<Entry>()
-const link = ref('')
+const message = ref('')
+const shareLink = ref('')
+const selectedId = ref('')
+const selected = computed(() => listing.value?.entries.find(item => item.id === selectedId.value))
+const editing = ref<'rename' | 'move'>()
+const inputName = ref('')
+const inputParent = ref<string | null>(null)
+const editError = ref('')
+const confirmation = ref<(Confirmation & { job: () => Promise<void> }) | null>(null)
 const fileInput = ref<HTMLInputElement>()
+const restoredInput = ref<HTMLInputElement>()
 const directoryInput = ref<HTMLInputElement>()
-const mib = (n:number) => (n/1048576).toLocaleString('zh-CN',{maximumFractionDigits:2})
+const folderInput = ref<HTMLInputElement>()
+const detailTitle = ref<HTMLElement>()
+const listTitle = ref<HTMLElement>()
+let opener: HTMLElement | null = null
+let listScroll = 0
+let sequence = 0
+let capacityPoll: number | undefined
 
-async function load() {status.value = await api('files'+query.value)}
-async function run(job:()=>Promise<void>) {
+function errorText(issue: unknown) {
+  return issue instanceof Error ? issue.message : '操作失败。请重试。'
+}
+async function load(next = path.value) {
+  const turn = ++sequence
+  const value = await listFiles(next.at(-1)?.id ?? null)
+  if (sequence !== turn) return
+  listing.value = value
+  capacity.value = value
+  path.value = next
+}
+const { items, processing, results, enqueue, cancel, retry, clear } = useUploads(async () => {
+  try { await load() } catch (issue) { error.value = errorText(issue) }
+})
+async function run(job: () => Promise<void>) {
   if (busy.value) return
-  busy.value = true; error.value = ''
-  try {await job()} catch(e) {error.value = (e as Error).message} finally {busy.value = false}
+  busy.value = true
+  error.value = ''
+  message.value = ''
+  try { await job() }
+  catch (issue) { error.value = errorText(issue) }
+  finally { busy.value = false }
 }
-async function open(i:number,e?:Entry) {
-  parents.value = parents.value.slice(0,i)
-  if(e) parents.value.push(e)
-  edit.value=undefined
-  await load()
+async function browserOpen(next: Entry[]) {
+  await load(next)
+  selectedId.value = ''
+  shareLink.value = ''
+  editing.value = undefined
 }
-async function makeFolder(name:string, parent:string|null) {
-  return api<{id:string}>('files','POST',{name,parent})
+async function showCreate() {
+  creating.value = true
+  await nextTick()
+  folderInput.value?.focus()
 }
 async function addFolder() {
-  await makeFolder(folder.value,parent.value)
-  folder.value=''
+  if (!folder.value.trim()) return
+  await newFolder(folder.value.trim(), parent.value)
+  folder.value = ''
+  creating.value = false
+  message.value = '目录已创建。'
   await load()
 }
-async function upload(files:FileList|null) {
-  if (!files?.length) return
-  const selected = Array.from(files)
-  if(fileInput.value) fileInput.value.value=''
-  if(directoryInput.value) directoryInput.value.value=''
-  notes.value=[]
-  let success=0
-  const known = new Map<string,string>()
-  for (const file of selected) {
-    const parts = (file.webkitRelativePath || file.name).split('/')
-    const name = parts.pop()!
-    let target = parent.value
-    try {
-      for (const part of parts) {
-        const key = JSON.stringify([target,part])
-        let id = known.get(key)
-        if (!id) {
-          const sibling = (await api<Listing>('files'+(target ? '?parent='+encodeURIComponent(target) : ''))).entries.find(e=>e.directory&&e.name===part)
-          id = sibling?.id ?? (await makeFolder(part,target)).id
-          known.set(key,id)
-        }
-        target = id
-      }
-      await api('files/upload?'+new URLSearchParams({name,...(target ? {parent:target} : {})}),'POST',file)
-      success++
-    } catch(e) {notes.value.push(`${file.webkitRelativePath || file.name} · ${(e as Error).message}`)}
+function addSelection(selection: Selected[]) {
+  if (!listing.value) return
+  error.value = ''
+  message.value = ''
+  if (!selection.length) {
+    message.value = '没有找到可上传的文件。空目录可用「新建目录」创建。'
+    return
   }
-  notes.value.unshift(`上传成功 ${success} / ${selected.length} 个文件`)
+  enqueue(selection, parent.value, listing.value.limit)
+}
+function pick(event: Event) {
+  const input = event.target as HTMLInputElement
+  const selection = Array.from(input.files ?? [], file => ({ file, path: file.webkitRelativePath || file.name }))
+  input.value = ''
+  addSelection(selection)
+}
+function dragEnter(event: DragEvent) {
+  if (!event.dataTransfer?.types.includes('Files')) return
+  event.preventDefault()
+  event.dataTransfer.dropEffect = 'copy'
+  dragging.value = true
+}
+async function drop(event: DragEvent) {
+  if (!event.dataTransfer?.types.includes('Files')) return
+  event.preventDefault()
+  dragging.value = false
+  try { addSelection(await droppedFiles(event.dataTransfer)) }
+  catch (issue) { error.value = '无法读取拖入的文件。请尝试使用上传按钮。' }
+}
+function dragLeave(event: DragEvent) {
+  if (!(event.currentTarget as HTMLElement).contains(event.relatedTarget as Node | null)) dragging.value = false
+}
+function showDetails(entry: Entry, mode?: 'rename' | 'move') {
+  if (!selected.value) {
+    const active = document.activeElement
+    opener = active instanceof HTMLElement ? active.closest('.action-menu')?.querySelector('button') ?? active : null
+    listScroll = window.scrollY
+  }
+  selectedId.value = entry.id
+  editing.value = mode
+  editError.value = ''
+  inputName.value = entry.name
+  inputParent.value = entry.parent
+  void nextTick(() => detailTitle.value?.focus())
+}
+async function closeDetails() {
+  selectedId.value = ''
+  editing.value = undefined
+  await nextTick()
+  if (opener?.isConnected) opener.focus({ preventScroll:true })
+  else listTitle.value?.focus({ preventScroll:true })
+  window.scrollTo({ top:listScroll, behavior:'instant' })
+  opener = null
+}
+const destinations = computed(() => {
+  const current = selected.value
+  const folders = listing.value?.folders ?? []
+  const byId = new Map(folders.map(item => [item.id, item]))
+  return folders.map(item => {
+    const names = [item.name]
+    const seen = new Set([item.id])
+    let invalid = item.id === current?.id
+    let ancestor = item.parent
+    while (ancestor && !seen.has(ancestor)) {
+      seen.add(ancestor)
+      if (ancestor === current?.id) invalid = true
+      const folder = byId.get(ancestor)
+      if (!folder) break
+      names.unshift(folder.name)
+      ancestor = folder.parent
+    }
+    return { id:item.id, label:names.join(' / '), invalid }
+  }).sort((a, b) => a.label.localeCompare(b.label, 'zh-CN'))
+})
+async function update(entry: Entry, change: { name?:string; parent?:string | null; published?:boolean }) {
+  await api('files/' + entry.id, 'PATCH', { name:entry.name, parent:entry.parent, ...change })
+}
+async function saveEdit() {
+  const entry = selected.value
+  if (!entry || !editing.value) return
+  const mode = editing.value
+  if (mode === 'rename' && !inputName.value.trim()) { editError.value = '请输入新名称。'; return }
+  editError.value = ''
+  try {
+    await update(entry, mode === 'rename' ? {name:inputName.value.trim()} : {parent:inputParent.value})
+  } catch (issue) { editError.value = errorText(issue); return }
+  editing.value = undefined
+  if (mode === 'move') await closeDetails()
+  message.value = mode === 'rename' ? '名称已更新。' : '已移至选定目录。'
   await load()
 }
-async function save(q:Entry) {
-  await api('files/'+q.id,'PATCH',{name:q.name,parent:q.parent,published:q.published})
-  edit.value=undefined
+async function remove(entry: Entry) {
+  await api('files/' + entry.id, 'DELETE')
+  if (selectedId.value === entry.id) await closeDetails()
+  shareLink.value = ''
   await load()
+  message.value = entry.directory ? '目录已删除。' : '文件已删除。'
 }
-async function remove(q:Entry) {
-  if (!confirm(q.directory ? `删除目录「${q.name}」及其全部内容？` : `删除「${q.name}」？`)) return
-  await api('files/'+q.id,'DELETE')
+function askRemove(entry: Entry) {
+  confirmation.value = {
+    title: `删除《${entry.name}》？`,
+    detail: entry.directory ? '此目录及其内容都会被删除，无法恢复。' : '文件将从文件库删除。公开链接也将无法下载。',
+    action: entry.directory ? '删除目录' : '删除文件',
+    job: () => remove(entry),
+  }
+}
+function publish(entry: Entry) {
+  if (!entry.published) return void run(async () => {
+    await update(entry, {published:true})
+    await load()
+    message.value = '文件已发布，可以复制公开链接。'
+  })
+  confirmation.value = {
+    title: `下架《${entry.name}》？`,
+    detail: '公开链接将无法下载，管理员仍可从文件库下载。',
+    action:'下架文件',
+    job: async () => {
+      await update(entry, {published:false})
+      shareLink.value = ''
+      await load()
+      message.value = '文件已下架。'
+    },
+  }
+}
+function confirmAction() {
+  const job = confirmation.value?.job
+  confirmation.value = null
+  if (job) void run(job)
+}
+async function setDistribution(enabled: boolean) {
+  await api('files/settings', 'POST', { public_enabled:enabled })
+  shareLink.value = ''
   await load()
+  message.value = enabled ? '公开分发已开启。仅主动发布的文件可公开下载。' : '公开分发已关闭。现有公开链接暂不可用。'
 }
-async function publicToggle(enabled:boolean) {
-  await api('files/settings','POST',{public_enabled:enabled})
-  link.value=''
-  await load()
+function toggleDistribution() {
+  if (!listing.value?.public_enabled) return void run(() => setDistribution(true))
+  confirmation.value = {
+    title:'关闭公开分发？', detail:'所有公开链接暂不可用。各文件的发布记录会保留。',
+    action:'关闭公开分发', job:() => setDistribution(false),
+  }
 }
-async function copy(q:Entry) {
-  link.value=new URL('/public/files/'+q.id,location.origin).href
-  await navigator.clipboard?.writeText(link.value).catch(()=>{})
+async function copy(entry: Entry) {
+  shareLink.value = new URL('/share/files/' + entry.id, location.origin).href
+  try {
+    await navigator.clipboard.writeText(shareLink.value)
+    message.value = '公开链接已复制。'
+  } catch {
+    message.value = '无法自动复制。请手动复制下面的公开链接。'
+    await nextTick()
+    restoredInput.value?.focus()
+    restoredInput.value?.select()
+  }
 }
-onMounted(()=>run(load))
+
+onMounted(() => void run(() => load()))
+function startCapacityPolling() {
+  capacityPoll = window.setInterval(async () => {
+    if (!listing.value || (!processing.value && document.hidden)) return
+    try { capacity.value = await api<Capacity>('files/capacity') } catch { /* A later successful refresh replaces cached capacity. */ }
+  }, 3500)
+}
+onActivated(startCapacityPolling)
+onDeactivated(() => window.clearInterval(capacityPoll))
+onBeforeUnmount(() => window.clearInterval(capacityPoll))
 </script>
 
 <template>
-  <div class="stack">
-    <p v-if="error" class="error" role="alert">{{ error }}</p>
-    <section v-if="status" class="panel">
-      <div class="split"><div><h2>文件库</h2><p>已用 {{ mib(status.used) }} / {{ mib(status.quota) }} MiB · 单文件上限 {{ mib(status.limit) }} MiB</p></div>
-        <button :disabled="busy" @click="run(()=>publicToggle(!status!.public_enabled))">{{status.public_enabled ? '关闭公开分发' : '开启公开分发'}}</button>
-      </div>
-      <progress :value="status.used" :max="status.quota" aria-label="文件库容量" />
-      <p v-if="link"><label>公开链接<input :value="link" readonly @focus="($event.target as HTMLInputElement).select()" /></label></p>
-    </section>
-    <section class="panel">
-      <div class="actions crumbs">
-        <button :disabled="busy" @click="run(()=>open(0))">根目录</button>
-        <button v-for="(p,i) in parents" :key="p.id" :disabled="busy" @click="run(()=>open(i+1))">{{ p.name }}</button>
-      </div>
-      <div class="actions">
-        <form class="actions" @submit.prevent="run(addFolder)"><input v-model="folder" placeholder="目录名称" aria-label="目录名称" required /><button :disabled="busy">新建目录</button></form>
-        <button :disabled="busy" class="primary" @click="fileInput?.click()">上传文件</button>
-        <button :disabled="busy" @click="directoryInput?.click()">上传目录</button>
-        <input ref="fileInput" type="file" multiple hidden @change="run(()=>upload(($event.target as HTMLInputElement).files))" />
-        <input ref="directoryInput" type="file" webkitdirectory multiple hidden @change="run(()=>upload(($event.target as HTMLInputElement).files))" />
-      </div>
-      <ul v-if="notes.length" role="status"><li v-for="(note,i) in notes" :key="i">{{ note }}</li></ul>
-      <form v-if="edit" class="edit" @submit.prevent="run(()=>save(edit!))">
-        <label>名称<input v-model="edit.name" required /></label>
-        <label>移动到<select v-model="edit.parent"><option :value="null">根目录</option><option v-for="p in status?.folders.filter(p=>p.id!==edit?.id)" :key="p.id" :value="p.id">{{ (p.parent ? '… / ' : '')+p.name }} · {{ p.id.slice(-6) }}</option></select></label>
-        <div class="actions"><button class="primary" :disabled="busy">保存</button><button type="button" @click="edit=undefined">取消</button></div>
-      </form>
-      <p v-if="status && !status.entries.length">此目录为空。</p>
-      <ul class="rows">
-        <li v-for="entry in status?.entries" :key="entry.id">
-          <button v-if="entry.directory" class="plain" :disabled="busy" @click="run(()=>open(parents.length,entry))">{{ entry.name }} /</button>
-          <a v-else :href="'/api/files/'+entry.id" download>{{ entry.name }}</a>
-          <small>{{entry.directory ? '目录' : entry.bytes.toLocaleString()+' 字节'}}{{entry.published ? ' · 已发布' : ''}}</small>
-          <div class="actions">
-            <button :disabled="busy" @click="edit={...entry}">改名 / 移动</button>
-            <button v-if="!entry.directory" :disabled="busy" @click="run(()=>save({...entry,published:!entry.published}))">{{ entry.published ? '下架' : '发布' }}</button>
-            <button v-if="entry.published && status?.public_enabled" @click="run(()=>copy(entry))">复制公开链接</button>
-            <button class="danger" :disabled="busy" @click="run(()=>remove(entry))">删除</button>
+  <div class="filedock" :class="{ 'filedock-detail-open': selected }">
+    <div class="filedock-toolbar">
+      <PageHeader title="FileDock 文件库" description="管理文件、目录和公开下载。">
+        <template #action>
+          <div v-if="listing" class="actions">
+            <button type="button" :disabled="busy" @click="showCreate">新建目录</button>
+            <ActionMenu label="上传" icon="upload" primary>
+              <button type="button" @click="fileInput?.click()">上传文件</button>
+              <button type="button" @click="directoryInput?.click()">上传目录</button>
+            </ActionMenu>
           </div>
-        </li>
-      </ul>
-    </section>
+        </template>
+      </PageHeader>
+    </div>
+
+    <div class="filedock-layout" :class="{ 'with-detail': selected }">
+      <div class="stack filedock-listing" @dragover="dragEnter" @dragleave="dragLeave" @drop="drop">
+        <TaskFeedback :message="error" tone="error" />
+        <TaskFeedback :message="message" tone="success" />
+        <p v-if="busy && !listing" role="status">正在获取文件库…</p>
+        <button v-else-if="!listing" type="button" class="primary" @click="run(() => load())">重新加载文件库</button>
+        <template v-if="listing">
+          <nav class="actions filedock-crumbs" aria-label="当前目录">
+            <button type="button" class="plain" :aria-current="!path.length ? 'location' : undefined" :disabled="busy" @click="run(() => browserOpen([]))">根目录</button>
+            <template v-for="(item, index) in path" :key="item.id">
+              <UiIcon name="chevron" />
+              <button type="button" class="plain" :aria-current="index === path.length - 1 ? 'location' : undefined" :disabled="busy" @click="run(() => browserOpen(path.slice(0, index + 1)))">{{ item.name }}</button>
+            </template>
+          </nav>
+          <form v-if="creating" class="panel filedock-create" @submit.prevent="run(addFolder)">
+            <label>目录名称<input ref="folderInput" v-model="folder" required /></label>
+            <div class="actions"><button class="primary" :disabled="busy">创建目录</button><button type="button" @click="creating = false">取消</button></div>
+          </form>
+          <section v-if="capacity" class="panel filedock-capacity">
+            <div class="split">
+              <div class="stack">
+                <div class="actions"><h2>文件库容量</h2><StatusBadge :tone="listing.public_enabled ? 'success' : 'neutral'">{{ listing.public_enabled ? '公开分发已开启' : '公开分发已关闭' }}</StatusBadge></div>
+                <div class="actions muted data-number">
+                  <span>已用 {{ displaySize(capacity.used) }} / {{ displaySize(capacity.quota) }}</span>
+                  <span>上传暂占 {{ displaySize(capacity.pending) }}</span>
+                  <span>单文件上限 {{ displaySize(capacity.limit) }}</span>
+                </div>
+              </div>
+              <button type="button" :disabled="busy" @click="toggleDistribution">{{ listing.public_enabled ? '关闭公开分发' : '开启公开分发' }}</button>
+            </div>
+            <progress :value="capacity.used" :max="capacity.quota" aria-label="文件库已用容量" />
+            <label v-if="shareLink">公开链接<input ref="restoredInput" :value="shareLink" readonly @focus="($event.target as HTMLInputElement).select()" /></label>
+          </section>
+          <UploadQueue :items="items" :processing="processing" :results="results" @cancel="cancel" @retry="retry" @clear="clear" />
+          <section class="panel filedock-files" :class="{ 'is-dragging':dragging, 'long-file-list': listing.entries.length > 100 }">
+            <div class="split">
+              <h2 ref="listTitle" tabindex="-1">文件列表</h2>
+              <div class="actions"><small>{{ dragging ? '松开以上传到当前目录' : '也可将文件或目录拖到这里' }}</small><button type="button" :disabled="busy" @click="run(() => load())">刷新目录</button></div>
+            </div>
+            <div v-if="listing.entries.length" class="file-columns file-column-labels" aria-hidden="true"><span>名称</span><span>大小</span><span>发布状态</span><span>操作</span></div>
+            <DataList label="目录内容" :empty="!listing.entries.length" empty-text="此目录为空，可以上传文件或新建目录。">
+              <li v-for="entry in listing.entries" :key="entry.id" class="file-columns">
+                <button type="button" class="plain file-name" @click="entry.directory ? run(() => browserOpen([...path, entry])) : showDetails(entry)">
+                  <UiIcon :name="entry.directory ? 'folder' : 'file'" /><span>{{ entry.name }}</span>
+                </button>
+                <small class="file-size data-number">{{ entry.directory ? '目录' : displaySize(entry.bytes) }}</small>
+                <div class="file-badge">
+                  <StatusBadge v-if="!entry.directory" :tone="entry.published && listing.public_enabled ? 'success' : 'neutral'">{{ entry.published ? '已发布' : '私有' }}</StatusBadge>
+                </div>
+                <ActionMenu class="file-action" :label="entry.name + ' 的操作'" icon="more" icon-only>
+                  <button type="button" @click="showDetails(entry)">详情</button>
+                  <a v-if="!entry.directory" :href="'/api/files/' + entry.id" download>下载</a>
+                  <button type="button" :disabled="busy" @click="showDetails(entry, 'rename')">改名</button>
+                  <button type="button" :disabled="busy" @click="showDetails(entry, 'move')">移动</button>
+                  <button v-if="!entry.directory && (entry.published || listing.public_enabled)" type="button" :disabled="busy" @click="publish(entry)">{{ entry.published ? '下架' : '发布' }}</button>
+                  <button v-if="entry.published && listing.public_enabled" type="button" @click="copy(entry)">复制公开链接</button>
+                  <button type="button" class="danger" :disabled="busy" @click="askRemove(entry)">删除</button>
+                </ActionMenu>
+              </li>
+            </DataList>
+          </section>
+        </template>
+      </div>
+      <aside v-if="selected" class="panel filedock-detail" aria-label="文件详情">
+        <div class="split">
+          <h2 ref="detailTitle" tabindex="-1">{{ selected.directory ? '目录详情' : '文件详情' }}</h2>
+          <button type="button" class="icon-button" aria-label="返回文件列表" @click="closeDetails"><UiIcon name="close" /></button>
+        </div>
+        <p class="filedock-detail-name"><strong>{{ selected.name }}</strong></p>
+        <p v-if="!selected.directory" class="data-number muted">{{ displaySize(selected.bytes) }} · {{ selected.published ? '已发布' : '私有' }}</p>
+        <div class="actions">
+          <a v-if="!selected.directory" class="button-link" :href="'/api/files/' + selected.id" download>下载文件</a>
+          <button type="button" @click="showDetails(selected, 'rename')">改名</button>
+          <button type="button" @click="showDetails(selected, 'move')">移动</button>
+        </div>
+        <form v-if="editing" class="file-edit-form" @submit.prevent="run(saveEdit)">
+          <label v-if="editing === 'rename'">新名称<input v-model="inputName" :aria-invalid="Boolean(editError)" :aria-describedby="editError ? 'file-edit-error' : undefined" required /></label>
+          <label v-else>目标目录
+            <select v-model="inputParent" :aria-invalid="Boolean(editError)" :aria-describedby="editError ? 'file-edit-error' : undefined">
+              <option :value="null">根目录</option>
+              <option v-for="item in destinations" :key="item.id" :value="item.id" :disabled="item.invalid">{{ item.label }}{{ item.invalid ? '（不能移入）' : '' }}</option>
+            </select>
+          </label>
+          <p v-if="editError" id="file-edit-error" class="field-error" role="alert">{{ editError }}</p>
+          <div class="actions"><button class="primary" :disabled="busy || (editing === 'rename' ? inputName.trim() === selected.name : inputParent === selected.parent)">保存更改</button><button type="button" @click="editing = undefined">取消</button></div>
+        </form>
+      </aside>
+    </div>
+    <input ref="fileInput" type="file" multiple hidden @change="pick" />
+    <input ref="directoryInput" type="file" webkitdirectory multiple hidden @change="pick" />
+    <ConfirmDialog :request="confirmation" @confirm="confirmAction" @dismiss="confirmation = null" />
   </div>
 </template>

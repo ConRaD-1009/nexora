@@ -18,12 +18,15 @@ pub fn routes() -> Router<App> {
     Router::new()
         .merge(passkeys::routes())
         .route("/setup", get(status).post(enroll))
+        .route("/setup/verify", post(verify_setup))
         .route("/login", post(login))
         .route("/logout", post(logout))
         .route("/me", get(me))
         .route("/password", post(change_password))
         .route("/mfa", post(mfa_start).put(mfa_enable))
+        .route("/sessions", get(sessions))
         .route("/sessions/revoke", post(revoke))
+        .route("/sessions/{id}", axum::routing::delete(revoke_session))
         .route("/users", get(users).post(invite))
         .route("/users/{id}", post(manage))
 }
@@ -127,6 +130,27 @@ async fn status(State(a): State<App>) -> Result<Json<Value>> {
         .await?;
     Ok(Json(json!({"setup_required":count==0})))
 }
+#[derive(Deserialize)]
+struct SetupCheck {
+    code: String,
+}
+async fn verify_setup(
+    State(a): State<App>,
+    h: HeaderMap,
+    Json(q): Json<SetupCheck>,
+) -> Result<Json<Value>> {
+    same_origin(&a, &h)?;
+    let (complete, expires): (bool, Option<i64>) = db::query_as(
+        "SELECT EXISTS(SELECT 1 FROM users), (SELECT expires FROM enrollment WHERE digest=? AND user_id IS NULL)"
+    ).bind(digest(&q.code)).fetch_one(&a.db).await?;
+    Ok(Json(
+        json!({"status":if complete {"complete"} else {match expires {
+            Some(n) if n > db::now() => "valid",
+            Some(_) => "expired",
+            None => "invalid",
+        }}}),
+    ))
+}
 pub(super) fn name(s: &str) -> Result<&str> {
     let s = s.trim();
     if s.is_empty() || s.len() > 80 || s.contains(':') || s.chars().any(char::is_control) {
@@ -168,7 +192,7 @@ async fn enroll(
     State(a): State<App>,
     h: HeaderMap,
     Json(input): Json<Enrollment>,
-) -> Result<Json<Value>> {
+) -> Result<(HeaderMap, Json<Value>)> {
     same_origin(&a, &h)?;
     let code = digest(&input.code);
     if !db::query_scalar::<bool>(
@@ -205,24 +229,31 @@ async fn enroll(
         {
             return Err(denied());
         }
-    } else {
-        let count: i64 = db::query_scalar("SELECT count(*) FROM users")
-            .fetch_one(&mut tx)
-            .await?;
-        if count != 0 {
-            return Err(denied());
-        }
-        db::query("INSERT INTO users(name,role,password) VALUES (?,'admin',?)")
-            .bind(name(input.name.as_deref().unwrap_or_default())?)
-            .bind(password)
-            .execute(&mut tx)
-            .await?;
+        tx.commit().await?;
+        return Ok((HeaderMap::new(), done()));
     }
+    let count: i64 = db::query_scalar("SELECT count(*) FROM users")
+        .fetch_one(&mut tx)
+        .await?;
+    if count != 0 {
+        return Err(denied());
+    }
+    let id = db::query("INSERT INTO users(name,role,password) VALUES (?,'admin',?)")
+        .bind(name(input.name.as_deref().unwrap_or_default())?)
+        .bind(password)
+        .execute(&mut tx)
+        .await?
+        .insert_id()?;
+    let raw = token();
+    db::query("INSERT INTO sessions(digest,user_id,expires) VALUES (?,?,?)")
+        .bind(digest(&raw))
+        .bind(id)
+        .bind(db::now() + TTL)
+        .execute(&mut tx)
+        .await?;
     tx.commit().await?;
-    if target.is_none() {
-        clear_setup_file(&a);
-    }
-    Ok(done())
+    clear_setup_file(&a);
+    Ok((set_cookie(&a, &raw, TTL)?, done()))
 }
 #[derive(Deserialize)]
 struct Login {
@@ -272,6 +303,9 @@ async fn login(
     .ok_or_else(denied)?;
     let current = pw.clone();
     check_password(&a, id, pw, input.password).await?;
+    if secret.is_some() && input.code.is_none() {
+        return Ok((HeaderMap::new(), Json(json!({"mfa_required":true}))));
+    }
     let mut tx = a.db.write().await?;
     let raw = token();
     if db::query_dialect("INSERT INTO sessions SELECT ?,id,? FROM users WHERE id=? AND active=1 AND password=? AND totp IS ?", "INSERT INTO sessions SELECT ?,id,? FROM users WHERE id=? AND active=1 AND CAST(password AS BINARY)=? AND CAST(totp AS BINARY) <=> ?").bind(digest(&raw)).bind(db::now()+TTL).bind(id).bind(current).bind(&secret).execute(&mut tx).await?.rows_affected()!=1 {return Err(denied());}
@@ -434,16 +468,65 @@ async fn revoke(State(a): State<App>, h: HeaderMap) -> Result<(HeaderMap, Json<V
         .await?;
     Ok((set_cookie(&a, "", 0)?, done()))
 }
+fn session_id(stored: &str) -> String {
+    digest(&format!("nexora-session-view:{stored}"))
+}
+async fn sessions(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>> {
+    let (id, _, _) = user(&a, &h).await?;
+    let current = session_digest(&h).ok_or_else(denied)?;
+    let rows: Vec<(String,i64)> = db::query_as(
+        "SELECT digest,expires FROM sessions WHERE user_id=? AND expires>? ORDER BY (digest=?) DESC,expires DESC,digest"
+    ).bind(id).bind(db::now()).bind(&current).fetch_all(&a.db).await?;
+    Ok(Json(json!(rows.into_iter().map(|(stored,expiry)| json!({"id":session_id(&stored),"current":stored==current,"expires_at":expiry})).collect::<Vec<_>>())))
+}
+async fn revoke_session(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(target): Path<String>,
+) -> Result<(HeaderMap, Json<Value>)> {
+    same_origin(&a, &h)?;
+    let current = session_digest(&h).ok_or_else(denied)?;
+    let mut tx = a.db.write().await?;
+    let (id, _, _) = session(&mut tx, &current).await?.ok_or_else(denied)?;
+    let rows: Vec<String> =
+        db::query_scalar("SELECT digest FROM sessions WHERE user_id=? AND expires>?")
+            .bind(id)
+            .bind(db::now())
+            .fetch_all(&mut tx)
+            .await?;
+    let stored = rows
+        .into_iter()
+        .find(|row| session_id(row) == target)
+        .ok_or_else(missing)?;
+    if db::query("DELETE FROM sessions WHERE user_id=? AND digest=?")
+        .bind(id)
+        .bind(&stored)
+        .execute(&mut tx)
+        .await?
+        .rows_affected()
+        != 1
+    {
+        return Err(missing());
+    }
+    tx.commit().await?;
+    let revoked_current = stored == current;
+    let headers = if revoked_current {
+        set_cookie(&a, "", 0)?
+    } else {
+        HeaderMap::new()
+    };
+    Ok((headers, Json(json!({"revoked_current":revoked_current}))))
+}
 async fn users(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>> {
     admin(&a, &h).await?;
-    let rows: Vec<(i64, String, String, bool)> =
-        db::query_as("SELECT id,name,role,active FROM users ORDER BY id")
+    let rows: Vec<(i64, String, String, bool, bool)> =
+        db::query_as("SELECT id,name,role,active,password IS NOT NULL FROM users ORDER BY id")
             .fetch_all(&a.db)
             .await?;
     Ok(Json(json!(
         rows.into_iter()
             .map(
-                |(id, name, role, active)| json!({"id":id,"name":name,"role":role,"active":active})
+                |(id, name, role, active, has_password)| json!({"id":id,"name":name,"role":role,"active":active,"has_password":has_password})
             )
             .collect::<Vec<_>>()
     )))
@@ -498,6 +581,37 @@ async fn manage(
     if actor == id {
         return Err(bad("不能在此停用或重置当前管理员"));
     }
+    let (_, account, _) = user(&a, &h).await?;
+    let target = format!("用户 #{id}");
+    if input.action == "revoke_sessions" {
+        let mut tx = a.db.write().await?;
+        if !db::query_scalar::<bool>(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND role='member')",
+        )
+        .bind(id)
+        .fetch_one(&mut tx)
+        .await?
+        {
+            return Err(missing());
+        }
+        let count = db::query("DELETE FROM sessions WHERE user_id=? AND expires>?")
+            .bind(id)
+            .bind(db::now())
+            .execute(&mut tx)
+            .await?
+            .rows_affected();
+        tx.commit().await?;
+        crate::operations::audit(
+            &a,
+            &account,
+            "撤销成员会话",
+            &target,
+            "success",
+            &format!("已撤销 {count} 个会话。"),
+        )
+        .await;
+        return Ok(Json(json!({"revoked":count})));
+    }
     let reset = match input.action.as_str() {
         "reset" => true,
         "disable" => false,
@@ -511,6 +625,7 @@ async fn manage(
         "DELETE FROM recovery_codes WHERE user_id=?",
         "DELETE FROM passkeys WHERE user_id=?",
         "DELETE FROM login_attempts WHERE user_id=?",
+        "DELETE FROM authdock_grants WHERE user_id=?",
     ] {
         db::query(query).bind(id).execute(&mut tx).await?;
     }
@@ -520,6 +635,19 @@ async fn manage(
         done()
     };
     tx.commit().await?;
+    crate::operations::audit(
+        &a,
+        &account,
+        if reset {
+            "重置成员"
+        } else {
+            "停用成员"
+        },
+        &target,
+        "success",
+        "登录凭据、会话和应用授权已清除。",
+    )
+    .await;
     Ok(result)
 }
 async fn mfa_start(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>> {
