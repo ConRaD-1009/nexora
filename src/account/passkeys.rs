@@ -1,4 +1,5 @@
 use crate::api::*;
+use crate::db;
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -71,7 +72,7 @@ pub fn routes() -> Router<App> {
         .route("/passkeys/login", post(login_start).put(login_finish))
 }
 async fn records(a: &App, id: i64) -> Result<Vec<Passkey>> {
-    let rows: Vec<String> = sqlx::query_scalar("SELECT data FROM passkeys WHERE user_id=?")
+    let rows: Vec<String> = db::query_scalar("SELECT data FROM passkeys WHERE user_id=?")
         .bind(id)
         .fetch_all(&a.db)
         .await?;
@@ -81,7 +82,7 @@ async fn records(a: &App, id: i64) -> Result<Vec<Passkey>> {
 }
 async fn list(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>> {
     let (id, _, _) = super::user(&a, &h).await?;
-    let rows: Vec<String> = sqlx::query_scalar("SELECT credential FROM passkeys WHERE user_id=?")
+    let rows: Vec<String> = db::query_scalar("SELECT credential FROM passkeys WHERE user_id=?")
         .bind(id)
         .fetch_all(&a.db)
         .await?;
@@ -94,7 +95,7 @@ async fn remove(
 ) -> Result<Json<Value>> {
     same_origin(&a, &h)?;
     let (id, _, _) = super::user(&a, &h).await?;
-    if sqlx::query("DELETE FROM passkeys WHERE user_id=? AND credential=?")
+    if db::query("DELETE FROM passkeys WHERE user_id=? AND credential=?")
         .bind(id)
         .bind(credential)
         .execute(&a.db)
@@ -151,7 +152,7 @@ async fn register_finish(
         .finish_passkey_registration(&q.credential, &state)
         .map_err(|_| bad("通行密钥注册验证未通过"))?;
     let key_id = hex::encode(key.cred_id());
-    if sqlx::query("INSERT INTO passkeys SELECT ?,u.id,? FROM users u JOIN sessions s ON s.user_id=u.id WHERE u.id=? AND u.active=1 AND s.digest=? AND s.expires>unixepoch() AND (SELECT count(*) FROM passkeys WHERE user_id=u.id)<10").bind(key_id).bind(serde_json::to_string(&key).map_err(|_|internal())?).bind(id).bind(session).execute(&a.db).await?.rows_affected()!=1{return Err(denied());}
+    if db::query("INSERT INTO passkeys SELECT ?,u.id,? FROM users u JOIN sessions s ON s.user_id=u.id WHERE u.id=? AND u.active=1 AND s.digest=? AND s.expires>? AND (SELECT count(*) FROM passkeys WHERE user_id=u.id)<10").bind(key_id).bind(serde_json::to_string(&key).map_err(|_|internal())?).bind(id).bind(session).bind(db::now()).execute(&a.db).await?.rows_affected()!=1{return Err(denied());}
     Ok(done())
 }
 #[derive(Deserialize)]
@@ -164,7 +165,7 @@ async fn login_start(
     Json(q): Json<Start>,
 ) -> Result<Json<Value>> {
     same_origin(&a, &h)?;
-    let id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE name=? AND active=1")
+    let id: i64 = db::query_scalar("SELECT id FROM users WHERE name=? AND active=1")
         .bind(super::name(&q.name)?)
         .fetch_optional(&a.db)
         .await?
@@ -193,21 +194,21 @@ async fn login_finish(
         .finish_passkey_authentication(&q.credential, &state)
         .map_err(|_| denied())?;
     let credential = hex::encode(auth.cred_id());
-    let mut tx = a.db.begin_with("BEGIN IMMEDIATE").await?;
-    let stored:String=sqlx::query_scalar("SELECT p.data FROM passkeys p JOIN users u ON u.id=p.user_id WHERE p.credential=? AND p.user_id=? AND u.active=1").bind(&credential).bind(id).fetch_optional(&mut *tx).await?.ok_or_else(denied)?;
+    let mut tx = a.db.write().await?;
+    let stored:String=db::query_scalar("SELECT p.data FROM passkeys p JOIN users u ON u.id=p.user_id WHERE p.credential=? AND p.user_id=? AND u.active=1").bind(&credential).bind(id).fetch_optional(&mut tx).await?.ok_or_else(denied)?;
     let mut key: Passkey = serde_json::from_str(&stored).map_err(|_| internal())?;
     key.update_credential(&auth).ok_or_else(denied)?;
-    sqlx::query("UPDATE passkeys SET data=? WHERE credential=?")
+    db::query("UPDATE passkeys SET data=? WHERE credential=?")
         .bind(serde_json::to_string(&key).map_err(|_| internal())?)
         .bind(credential)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await?;
     let raw = token();
-    sqlx::query("INSERT INTO sessions VALUES (?,?,unixepoch()+?)")
+    db::query("INSERT INTO sessions VALUES (?,?,?)")
         .bind(digest(&raw))
         .bind(id)
-        .bind(super::TTL)
-        .execute(&mut *tx)
+        .bind(db::now() + super::TTL)
+        .execute(&mut tx)
         .await?;
     tx.commit().await?;
     Ok((super::set_cookie(&a, &raw, super::TTL)?, done()))

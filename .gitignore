@@ -49,3 +49,7 @@ cypress.config.*
 setup-code
 setup-code.tmp
 instance.lock
+
+# Binds an external database to one Nexora data directory
+mysql-storage-id
+mysql-storage-id.tmp

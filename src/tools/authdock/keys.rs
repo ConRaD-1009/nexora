@@ -1,3 +1,5 @@
+use crate::db;
+use crate::db::Pool;
 use aes_gcm::Aes256Gcm;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use openssl::{
@@ -9,7 +11,6 @@ use openssl::{
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::SqlitePool;
 use std::io;
 
 const RSA_CONTEXT: &str = "authdock:oidc:rs256";
@@ -22,13 +23,12 @@ pub struct Keys {
 }
 
 impl Keys {
-    pub async fn load(db: &SqlitePool, key: &Aes256Gcm, issuer: &str) -> io::Result<Self> {
-        let row: Option<(String, String, String)> = sqlx::query_as(
-            "SELECT issuer,private_key,subject_key FROM authdock_signing WHERE id=1",
-        )
-        .fetch_optional(db)
-        .await
-        .map_err(io::Error::other)?;
+    pub async fn load(db: &Pool, key: &Aes256Gcm, issuer: &str) -> io::Result<Self> {
+        let row: Option<(String, String, String)> =
+            db::query_as("SELECT issuer,private_key,subject_key FROM authdock_signing WHERE id=1")
+                .fetch_optional(db)
+                .await
+                .map_err(io::Error::other)?;
         let (rsa, subject_key) = match row {
             Some((stored, rsa, sub)) => {
                 if stored != issuer {
@@ -58,7 +58,7 @@ impl Keys {
                     .map_err(|_| io::Error::other("Cannot seal AuthDock signing key"))?;
                 let sealed_sub = crate::secrets::seal(key, SUB_CONTEXT, &sub)
                     .map_err(|_| io::Error::other("Cannot seal AuthDock subject key"))?;
-                sqlx::query("INSERT INTO authdock_signing VALUES(1,?,?,?)")
+                db::query("INSERT INTO authdock_signing VALUES(1,?,?,?)")
                     .bind(issuer)
                     .bind(sealed_rsa)
                     .bind(sealed_sub)

@@ -1,4 +1,5 @@
 use super::parse_redirect;
+use crate::db;
 use crate::{account, api::*};
 use axum::{
     Json, Router,
@@ -27,11 +28,18 @@ struct Client {
     confidential: bool,
     enabled: bool,
 }
+db::mysql_rows::mysql_record!(Client {
+    id,
+    name,
+    confidential,
+    enabled
+});
+
 async fn clients(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>> {
     account::admin(&a, &h).await?;
-    let rows:Vec<Client>=sqlx::query_as("SELECT id,name,secret_digest IS NOT NULL AS confidential,enabled FROM authdock_clients ORDER BY name,id").fetch_all(&a.db).await?;
+    let rows:Vec<Client>=db::query_as("SELECT id,name,secret_digest IS NOT NULL AS confidential,enabled FROM authdock_clients ORDER BY name,id").fetch_all(&a.db).await?;
     let redirects: Vec<(String, String)> =
-        sqlx::query_as("SELECT client_id,uri FROM authdock_redirects ORDER BY uri")
+        db::query_as("SELECT client_id,uri FROM authdock_redirects ORDER BY uri")
             .fetch_all(&a.db)
             .await?;
     Ok(Json(json!({"clients":rows.into_iter().map(|c| {
@@ -70,19 +78,19 @@ async fn create(State(a): State<App>, h: HeaderMap, Json(q): Json<New>) -> Resul
     }
     let id = token();
     let secret = q.confidential.then(token);
-    let mut tx = a.db.begin().await?;
-    sqlx::query("INSERT INTO authdock_clients(id,name,sector,secret_digest) VALUES(?,?,?,?)")
+    let mut tx = a.db.write().await?;
+    db::query("INSERT INTO authdock_clients(id,name,sector,secret_digest) VALUES(?,?,?,?)")
         .bind(&id)
         .bind(name)
         .bind(sector.ok_or_else(internal)?)
         .bind(secret.as_deref().map(digest))
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await?;
     for uri in uris {
-        sqlx::query("INSERT INTO authdock_redirects(client_id,uri) VALUES(?,?)")
+        db::query("INSERT INTO authdock_redirects(client_id,uri) VALUES(?,?)")
             .bind(&id)
             .bind(uri)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await?;
     }
     tx.commit().await?;
@@ -100,11 +108,11 @@ async fn change_status(
 ) -> Result<Json<Value>> {
     same_origin(&a, &h)?;
     account::admin(&a, &h).await?;
-    let mut tx = a.db.begin().await?;
-    if sqlx::query("UPDATE authdock_clients SET enabled=? WHERE id=?")
+    let mut tx = a.db.write().await?;
+    if db::query("UPDATE authdock_clients SET enabled=? WHERE id=?")
         .bind(q.enabled)
         .bind(&id)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await?
         .rows_affected()
         == 0
@@ -116,7 +124,7 @@ async fn change_status(
             "DELETE FROM authdock_requests WHERE client_id=?",
             "DELETE FROM authdock_grants WHERE client_id=?",
         ] {
-            sqlx::query(statement).bind(&id).execute(&mut *tx).await?;
+            db::query(statement).bind(&id).execute(&mut tx).await?;
         }
     }
     tx.commit().await?;
@@ -125,14 +133,14 @@ async fn change_status(
 async fn rotate(State(a): State<App>, h: HeaderMap, Path(id): Path<String>) -> Result<Json<Value>> {
     same_origin(&a, &h)?;
     account::admin(&a, &h).await?;
-    let mut tx = a.db.begin().await?;
+    let mut tx = a.db.write().await?;
     let secret = token();
-    if sqlx::query(
+    if db::query(
         "UPDATE authdock_clients SET secret_digest=? WHERE id=? AND secret_digest IS NOT NULL",
     )
     .bind(digest(&secret))
     .bind(&id)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await?
     .rows_affected()
         == 0
@@ -144,14 +152,14 @@ async fn rotate(State(a): State<App>, h: HeaderMap, Path(id): Path<String>) -> R
         "DELETE FROM authdock_codes WHERE client_id=?",
         "DELETE FROM authdock_access WHERE client_id=?",
     ] {
-        sqlx::query(statement).bind(&id).execute(&mut *tx).await?;
+        db::query(statement).bind(&id).execute(&mut tx).await?;
     }
     tx.commit().await?;
     Ok(Json(json!({"client_id":id,"client_secret":secret})))
 }
 async fn grants(State(a): State<App>, h: HeaderMap, Path(id): Path<String>) -> Result<Json<Value>> {
     account::admin(&a, &h).await?;
-    let rows:Vec<(i64,String,bool)>=sqlx::query_as("SELECT g.user_id,u.name,g.profile FROM authdock_grants g JOIN users u ON u.id=g.user_id WHERE g.client_id=? AND u.active=1 ORDER BY u.name").bind(id).fetch_all(&a.db).await?;
+    let rows:Vec<(i64,String,bool)>=db::query_as("SELECT g.user_id,u.name,g.profile FROM authdock_grants g JOIN users u ON u.id=g.user_id WHERE g.client_id=? AND u.active=1 ORDER BY u.name").bind(id).fetch_all(&a.db).await?;
     Ok(Json(
         json!({"grants":rows.into_iter().map(|(id,name,profile)|json!({"id":id,"name":name,"profile":profile})).collect::<Vec<_>>()}),
     ))
@@ -167,7 +175,7 @@ async fn revoke(
 }
 async fn my_grants(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>> {
     let (user, _, _) = account::user(&a, &h).await?;
-    let rows:Vec<(String,String,bool)>=sqlx::query_as("SELECT g.client_id,c.name,g.profile FROM authdock_grants g JOIN authdock_clients c ON c.id=g.client_id WHERE g.user_id=? AND c.enabled=1 ORDER BY c.name").bind(user).fetch_all(&a.db).await?;
+    let rows:Vec<(String,String,bool)>=db::query_as("SELECT g.client_id,c.name,g.profile FROM authdock_grants g JOIN authdock_clients c ON c.id=g.client_id WHERE g.user_id=? AND c.enabled=1 ORDER BY c.name").bind(user).fetch_all(&a.db).await?;
     Ok(Json(
         json!({"grants":rows.into_iter().map(|(id,name,profile)|json!({"id":id,"name":name,"profile":profile})).collect::<Vec<_>>()}),
     ))
@@ -182,7 +190,7 @@ async fn revoke_own(
     remove_grant(&a, &id, user).await
 }
 async fn remove_grant(a: &App, client: &str, user: i64) -> Result<Json<Value>> {
-    sqlx::query("DELETE FROM authdock_grants WHERE client_id=? AND user_id=?")
+    db::query("DELETE FROM authdock_grants WHERE client_id=? AND user_id=?")
         .bind(client)
         .bind(user)
         .execute(&a.db)

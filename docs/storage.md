@@ -1,0 +1,31 @@
+# 数据库与本地存储
+
+[返回文档目录](README.md)
+
+结构化数据可以保存到 SQLite 或 MySQL。FileDock 的文件内容始终保存在 `NEXORA_DATA_DIR/objects/`，不会写入数据库。
+
+## 默认使用 SQLite
+
+不设置 `NEXORA_DATABASE_URL` 时，Nexora 使用本地 SQLite。数据库文件为 `NEXORA_DATA_DIR/nexora.sqlite3`。既有 SQLite 实例不需要修改配置。
+
+## 可选的 MySQL 8.0 后端
+
+MySQL 模式支持 8.0.17 起的 MySQL 8.0 修订版本，账户、FileDock 元数据、AuthDock 和通知数据都保存在 MySQL 中。本地文件内容不会写入 MySQL。
+
+为新实例预先创建一个空数据库和专用数据库账号。账号需要在该库内读取和修改数据，以及首次启动和升级时创建、修改表、索引和外键的权限。Nexora 不会创建数据库。用空的本地数据目录配置新安装，例如：
+
+```bash
+export NEXORA_DATA_DIR=/var/lib/nexora-mysql
+export NEXORA_DATABASE_URL='mysql://nexora:ENCODED_PASSWORD@db.example.com:3306/nexora'
+cargo run --locked
+```
+
+将真实连接串放在只允许服务账号读取的部署配置中，并对密码里的 `@`、`:`、`/` 等字符做 URL 百分号编码。MySQL 连接默认校验证书和主机名，私有 CA 可通过连接参数 `ssl-ca` 指定。仅本地开发若没有 TLS，可显式使用 `?ssl-mode=disabled`。数据库连不上时服务会失败退出，不会回退到 SQLite。
+
+同一个 MySQL 数据库只能供一个 Nexora 进程使用，且必须搭配首次初始化时绑定的本地数据目录。设置连接串不会将旧的 SQLite 数据导入 MySQL，也不要直接给现有 SQLite 数据目录改用 MySQL。数据库迁移是同一种数据库内部的结构升级。
+
+## 备份所需数据
+
+先停止 Nexora，再一并保管数据库、`NEXORA_DATA_DIR/objects/` 和 `NEXORA_DATA_DIR/instance.key`。SQLite 模式下备份本地数据库文件。MySQL 模式下备份 MySQL 数据库，并另外保留同一数据目录下的 `mysql-storage-id`。
+
+密钥丢失后，已加密的 TOTP、通知配置和 AuthDock 签名材料无法解密。恢复时使用原 Issuer、数据库和实例密钥，以延续应用配置、JWKS 签名和用户标识。正式备份恢复流程留到 M3。

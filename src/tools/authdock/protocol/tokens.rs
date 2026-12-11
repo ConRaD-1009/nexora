@@ -1,3 +1,4 @@
+use crate::db;
 use crate::{
     account,
     api::{self, App},
@@ -90,6 +91,16 @@ struct Code {
     nonce: Option<String>,
     profile: bool,
 }
+db::mysql_rows::mysql_record!(Code {
+    client_id,
+    user_id,
+    session_digest,
+    redirect_uri,
+    challenge,
+    nonce,
+    profile
+});
+
 #[derive(Serialize)]
 struct IdToken<'a> {
     iss: &'a str,
@@ -174,14 +185,13 @@ pub(super) async fn token(
         .redirect_uri
         .as_deref()
         .ok_or_else(|| invalid("invalid_request"))?;
-    let mut tx = a.db.begin_with("BEGIN IMMEDIATE").await?;
-    let (sector, stored): (String, Option<String>) = sqlx::query_as(
-        "SELECT sector,secret_digest FROM authdock_clients WHERE id=? AND enabled=1",
-    )
-    .bind(&client)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(invalid_client)?;
+    let mut tx = a.db.write().await?;
+    let (sector, stored): (String, Option<String>) =
+        db::query_as("SELECT sector,secret_digest FROM authdock_clients WHERE id=? AND enabled=1")
+            .bind(&client)
+            .fetch_optional(&mut tx)
+            .await?
+            .ok_or_else(invalid_client)?;
     match (stored, secret) {
         (None, None) => {}
         (Some(stored), Some(secret))
@@ -190,23 +200,21 @@ pub(super) async fn token(
         _ => return Err(invalid_client()),
     }
     let code_digest = api::digest(raw_code);
-    let row:Code=sqlx::query_as("SELECT client_id,user_id,session_digest,redirect_uri,challenge,nonce,profile FROM authdock_codes WHERE digest=? AND expires>unixepoch()")
-        .bind(&code_digest).fetch_optional(&mut *tx).await?.ok_or_else(||invalid("invalid_grant"))?;
+    let row:Code=db::query_as("SELECT client_id,user_id,session_digest,redirect_uri,challenge,nonce,profile FROM authdock_codes WHERE digest=? AND expires>?")
+        .bind(&code_digest).bind(db::now()).fetch_optional(&mut tx).await?.ok_or_else(||invalid("invalid_grant"))?;
     if row.client_id != client
         || row.redirect_uri != redirect
         || row.challenge != URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
     {
         return Err(invalid("invalid_grant"));
     }
-    if account::session(&mut *tx, &row.session_digest)
+    if account::session(&mut tx, &row.session_digest)
         .await?
         .is_none_or(|u| u.0 != row.user_id)
     {
         return Err(invalid("invalid_grant"));
     }
-    let now: i64 = sqlx::query_scalar("SELECT unixepoch()")
-        .fetch_one(&mut *tx)
-        .await?;
+    let now = db::now();
     let access = api::token();
     let sub = a.authdock.subject(&sector, row.user_id)?;
     let jwt = a.authdock.sign(&IdToken {
@@ -218,18 +226,18 @@ pub(super) async fn token(
         at_hash: URL_SAFE_NO_PAD.encode(&Sha256::digest(access.as_bytes())[..16]),
         nonce: row.nonce.as_deref(),
     })?;
-    sqlx::query("DELETE FROM authdock_codes WHERE digest=?")
+    db::query("DELETE FROM authdock_codes WHERE digest=?")
         .bind(code_digest)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await?;
-    sqlx::query("INSERT INTO authdock_access VALUES(?,?,?,?,?,?)")
+    db::query("INSERT INTO authdock_access VALUES(?,?,?,?,?,?)")
         .bind(api::digest(&access))
         .bind(client)
         .bind(row.user_id)
         .bind(row.session_digest)
         .bind(row.profile)
         .bind(now + ACCESS_TTL)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await?;
     tx.commit().await?;
     Ok(Json(json!({
@@ -249,10 +257,10 @@ pub(super) async fn userinfo(State(a): State<App>, h: HeaderMap) -> OAuthResult<
         .filter(|(scheme, token)| scheme.eq_ignore_ascii_case("Bearer") && is_token(token))
         .map(|(_, token)| token)
         .ok_or_else(invalid_token)?;
-    let mut tx = a.db.begin().await?;
-    let (sector,user,sid,profile):(String,i64,String,bool)=sqlx::query_as("SELECT c.sector,t.user_id,t.session_digest,t.profile FROM authdock_access t JOIN authdock_clients c ON t.client_id=c.id WHERE t.digest=? AND c.enabled=1 AND t.expires>unixepoch()")
-        .bind(api::digest(raw)).fetch_optional(&mut *tx).await?.ok_or_else(invalid_token)?;
-    let (_, name, _) = account::session(&mut *tx, &sid)
+    let mut tx = a.db.read().await?;
+    let (sector,user,sid,profile):(String,i64,String,bool)=db::query_as("SELECT c.sector,t.user_id,t.session_digest,t.profile FROM authdock_access t JOIN authdock_clients c ON t.client_id=c.id WHERE t.digest=? AND c.enabled=1 AND t.expires>?")
+        .bind(api::digest(raw)).bind(db::now()).fetch_optional(&mut tx).await?.ok_or_else(invalid_token)?;
+    let (_, name, _) = account::session(&mut tx, &sid)
         .await?
         .filter(|u| u.0 == user)
         .ok_or_else(invalid_token)?;

@@ -1,3 +1,4 @@
+use crate::db;
 use crate::{account::admin, api::*};
 use axum::{
     Json, Router,
@@ -45,7 +46,7 @@ pub async fn clean(app: &App) -> std::io::Result<()> {
         }
         if name.ends_with(".part")
             || valid_id(name)
-                && !sqlx::query_scalar::<_, bool>(
+                && !db::query_scalar::<bool>(
                     "SELECT EXISTS(SELECT 1 FROM files WHERE id=? AND directory=0)",
                 )
                 .bind(name)
@@ -81,6 +82,15 @@ struct Entry {
     bytes: i64,
     published: bool,
 }
+db::mysql_rows::mysql_record!(Entry {
+    id,
+    parent,
+    name,
+    directory,
+    bytes,
+    published
+});
+
 #[derive(Deserialize)]
 struct Folder {
     parent: Option<String>,
@@ -92,7 +102,7 @@ struct New {
 }
 async fn parent(app: &App, id: Option<&str>) -> Result<()> {
     if let Some(id) = id
-        && !sqlx::query_scalar::<_, bool>(
+        && !db::query_scalar::<bool>(
             "SELECT EXISTS(SELECT 1 FROM files WHERE id=? AND directory=1)",
         )
         .bind(id)
@@ -106,18 +116,20 @@ async fn parent(app: &App, id: Option<&str>) -> Result<()> {
 async fn list(State(a): State<App>, h: HeaderMap, Query(q): Query<Folder>) -> Result<Json<Value>> {
     admin(&a, &h).await?;
     parent(&a, q.parent.as_deref()).await?;
-    let entries: Vec<Entry> =
-        sqlx::query_as("SELECT * FROM files WHERE parent IS ? ORDER BY directory DESC,name")
-            .bind(&q.parent)
-            .fetch_all(&a.db)
-            .await?;
-    let folders: Vec<Entry> = sqlx::query_as("SELECT * FROM files WHERE directory=1 ORDER BY name")
+    let entries: Vec<Entry> = db::rows_dialect(
+        "SELECT * FROM files WHERE parent IS ? ORDER BY directory DESC,name",
+        "SELECT * FROM files WHERE parent <=> ? ORDER BY directory DESC,name",
+    )
+    .bind(&q.parent)
+    .fetch_all(&a.db)
+    .await?;
+    let folders: Vec<Entry> = db::query_as("SELECT * FROM files WHERE directory=1 ORDER BY name")
         .fetch_all(&a.db)
         .await?;
-    let used: i64 = sqlx::query_scalar("SELECT coalesce(sum(bytes),0) FROM files")
+    let used: i64 = db::query_scalar("SELECT CAST(COALESCE(SUM(bytes),0) AS SIGNED) FROM files")
         .fetch_one(&a.db)
         .await?;
-    let enabled: bool = sqlx::query_scalar("SELECT public_enabled FROM file_settings WHERE id=1")
+    let enabled: bool = db::query_scalar("SELECT public_enabled FROM file_settings WHERE id=1")
         .fetch_one(&a.db)
         .await?;
     Ok(Json(
@@ -130,7 +142,7 @@ async fn directory(State(a): State<App>, h: HeaderMap, Json(q): Json<New>) -> Re
     let _lock = a.file_lock.lock().await;
     parent(&a, q.parent.as_deref()).await?;
     let id = token();
-    sqlx::query("INSERT INTO files(id,parent,name,directory) VALUES (?,?,?,1)")
+    db::query("INSERT INTO files(id,parent,name,directory) VALUES (?,?,?,1)")
         .bind(&id)
         .bind(q.parent)
         .bind(filename(&q.name)?)
@@ -155,7 +167,7 @@ async fn upload(
     filename(&q.name)?;
     let guard = a.file_lock.clone().lock_owned().await;
     parent(&a, q.parent.as_deref()).await?;
-    let used: i64 = sqlx::query_scalar("SELECT coalesce(sum(bytes),0) FROM files")
+    let used: i64 = db::query_scalar("SELECT CAST(COALESCE(SUM(bytes),0) AS SIGNED) FROM files")
         .fetch_one(&a.db)
         .await?;
     let allowance = LIMIT.min(QUOTA - used);
@@ -214,13 +226,13 @@ async fn commit_upload(
     stage: Staging,
     size: i64,
 ) -> Result<Json<Value>> {
-    let mut tx = a.db.begin().await?;
-    sqlx::query("INSERT INTO files(id,parent,name,directory,bytes) VALUES (?,?,?,0,?)")
+    let mut tx = a.db.write().await?;
+    db::query("INSERT INTO files(id,parent,name,directory,bytes) VALUES (?,?,?,0,?)")
         .bind(&id)
         .bind(&q.parent)
         .bind(&q.name)
         .bind(size)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await?;
     crate::notifications::enqueue(&mut tx, crate::notifications::Event::FileSaved, &id).await;
     let object = a.objects.join(&id);
@@ -247,22 +259,28 @@ async fn edit(
     admin(&a, &h).await?;
     let _lock = a.file_lock.lock().await;
     parent(&a, q.parent.as_deref()).await?;
-    if let Some(target)=&q.parent && sqlx::query_scalar::<_,bool>("WITH RECURSIVE descendants(id) AS (SELECT ? UNION ALL SELECT f.id FROM files f JOIN descendants d ON d.id=f.parent) SELECT EXISTS(SELECT 1 FROM descendants WHERE id=?)").bind(&id).bind(target).fetch_one(&a.db).await? {
+    if let Some(target)=&q.parent && db::query_scalar::<bool>("WITH RECURSIVE descendants(id) AS (SELECT id FROM files WHERE id=? UNION ALL SELECT f.id FROM files f JOIN descendants d ON d.id=f.parent) SELECT EXISTS(SELECT 1 FROM descendants WHERE id=?)").bind(&id).bind(target).fetch_one(&a.db).await? {
         return Err(bad("不能移动到自身或其子目录"));
     }
-    if sqlx::query("UPDATE files SET name=?,parent=?,published=CASE WHEN directory=0 THEN coalesce(?,published) ELSE 0 END WHERE id=?").bind(filename(&q.name)?).bind(q.parent).bind(q.published).bind(id).execute(&a.db).await?.rows_affected()!=1 {return Err(missing());}
+    if db::query("UPDATE files SET name=?,parent=?,published=CASE WHEN directory=0 THEN coalesce(?,published) ELSE 0 END WHERE id=?").bind(filename(&q.name)?).bind(q.parent).bind(q.published).bind(id).execute(&a.db).await?.rows_affected()!=1 {return Err(missing());}
     Ok(done())
 }
 async fn remove(State(a): State<App>, h: HeaderMap, Path(id): Path<String>) -> Result<Json<Value>> {
     same_origin(&a, &h)?;
     admin(&a, &h).await?;
     let _lock = a.file_lock.lock().await;
-    let mut tx = a.db.begin().await?;
-    let ids:Vec<(String,bool)>=sqlx::query_as("WITH RECURSIVE subtree(id,directory) AS (SELECT id,directory FROM files WHERE id=? UNION ALL SELECT f.id,f.directory FROM files f JOIN subtree s ON f.parent=s.id) SELECT * FROM subtree").bind(&id).fetch_all(&mut *tx).await?;
+    let mut tx = a.db.write().await?;
+    let ids:Vec<(String,bool)>=db::query_as("WITH RECURSIVE subtree(id,directory,depth) AS (SELECT id,directory,0 FROM files WHERE id=? UNION ALL SELECT f.id,f.directory,s.depth+1 FROM files f JOIN subtree s ON f.parent=s.id) SELECT id,directory FROM subtree ORDER BY depth DESC").bind(&id).fetch_all(&mut tx).await?;
     if ids.is_empty() {
         return Err(missing());
     }
-    sqlx::query("WITH RECURSIVE subtree(id) AS (SELECT id FROM files WHERE id=? UNION ALL SELECT f.id FROM files f JOIN subtree s ON f.parent=s.id) DELETE FROM files WHERE id IN (SELECT id FROM subtree)").bind(id).execute(&mut *tx).await?;
+    // InnoDB enforces the parent foreign key for each deleted row.
+    for (id, _) in &ids {
+        db::query("DELETE FROM files WHERE id=?")
+            .bind(id)
+            .execute(&mut tx)
+            .await?;
+    }
     tx.commit().await?;
     for (id, dir) in ids {
         if !dir && tokio::fs::remove_file(a.objects.join(id)).await.is_err() {
@@ -282,7 +300,7 @@ async fn settings(
 ) -> Result<Json<Value>> {
     same_origin(&a, &h)?;
     admin(&a, &h).await?;
-    sqlx::query("UPDATE file_settings SET public_enabled=? WHERE id=1")
+    db::query("UPDATE file_settings SET public_enabled=? WHERE id=1")
         .bind(q.public_enabled)
         .execute(&a.db)
         .await?;
@@ -299,7 +317,7 @@ async fn stream(a: App, id: String, public: bool) -> Result<Response> {
     if !valid_id(&id) {
         return Err(missing());
     }
-    let (name,size):(String,i64)=sqlx::query_as("SELECT name,bytes FROM files WHERE id=? AND directory=0 AND (NOT ? OR (published=1 AND (SELECT public_enabled FROM file_settings WHERE id=1)=1))").bind(&id).bind(public).fetch_optional(&a.db).await?.ok_or_else(missing)?;
+    let (name,size):(String,i64)=db::query_as("SELECT name,bytes FROM files WHERE id=? AND directory=0 AND (NOT ? OR (published=1 AND (SELECT public_enabled FROM file_settings WHERE id=1)=1))").bind(&id).bind(public).fetch_optional(&a.db).await?.ok_or_else(missing)?;
     let file = tokio::fs::File::open(a.objects.join(id)).await?;
     let encoded: String = url::form_urlencoded::byte_serialize(name.as_bytes())
         .collect::<String>()

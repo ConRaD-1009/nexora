@@ -3,7 +3,7 @@
 ## 项目结构
 
 - 从当前仓库继续开发，沿用根目录 `LICENSE`。旧版 Nexora 仅作功能参考，新版面向全新安装。
-- `src/` 是单一 Rust 服务，`web/` 是单一 Vue 控制台，`migrations/` 放新版 SQLite 向前迁移。FileDock 和 AuthDock 随服务发行，通知归系统设置。功能落地时再增加模块，路由由应用入口显式装配。
+- `src/` 是单一 Rust 服务，`web/` 是单一 Vue 控制台，`migrations/` 放新版 SQLite 向前迁移，`migrations/mysql/` 放 MySQL 8.0 向前迁移。FileDock 和 AuthDock 随服务发行，通知归系统设置。功能落地时再增加模块，路由由应用入口显式装配。
 - 修改数据库结构时新增迁移，保留已应用的 SQL 文件及其换行。默认在回环地址监听，实际部署通过 HTTPS 反向代理访问。
 
 ## 本地目录

@@ -1,3 +1,4 @@
+use crate::db::Pool;
 use axum::{
     Json,
     http::{HeaderMap, StatusCode},
@@ -6,12 +7,11 @@ use axum::{
 use rand::{RngCore, rngs::OsRng};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use sqlx::SqlitePool;
 use std::{path::PathBuf, sync::Arc};
 
 #[derive(Clone)]
 pub struct App {
-    pub db: SqlitePool,
+    pub db: Pool,
     pub origin: String,
     pub secure: bool,
     pub objects: PathBuf,

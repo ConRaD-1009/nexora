@@ -1,3 +1,4 @@
+use crate::db;
 use crate::{account::admin, api::*};
 use axum::{
     Json, Router,
@@ -107,12 +108,12 @@ impl Config {
 }
 async fn list(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>> {
     admin(&a, &h).await?;
-    let channels: Vec<(String, bool, bool, bool)> = sqlx::query_as(
+    let channels: Vec<(String, bool, bool, bool)> = db::query_as(
         "SELECT name,enabled,file_saved,auth_granted FROM notification_channels ORDER BY name",
     )
     .fetch_all(&a.db)
     .await?;
-    let deliveries: Vec<(i64, String, bool, String, i64, i64, String)> = sqlx::query_as(
+    let deliveries: Vec<(i64, String, bool, String, i64, i64, String)> = db::query_as(
         "SELECT id,channel,test,status,attempts,next_at,event FROM deliveries ORDER BY id DESC LIMIT 40",
     )
     .fetch_all(&a.db)
@@ -130,15 +131,15 @@ async fn save(
     same_origin(&a, &h)?;
     admin(&a, &h).await?;
     channel(&name)?;
-    let mut tx = a.db.begin().await?;
+    let mut tx = a.db.write().await?;
     let cleared = q.clear == Some(true);
     if cleared {
         if q.config.is_some() || q.enabled {
             return Err(bad("清除配置前请停用通道"));
         }
-        sqlx::query("DELETE FROM notification_channels WHERE name=?")
+        db::query("DELETE FROM notification_channels WHERE name=?")
             .bind(&name)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await?;
     } else if let Some(config) = q.config {
         config.check(&name)?;
@@ -147,13 +148,18 @@ async fn save(
             &name,
             &serde_json::to_vec(&config).map_err(|_| internal())?,
         )?;
-        sqlx::query("INSERT INTO notification_channels(name,enabled,file_saved,config,auth_granted) VALUES (?,?,?,?,COALESCE(?,0)) ON CONFLICT(name) DO UPDATE SET enabled=excluded.enabled,file_saved=excluded.file_saved,config=excluded.config,auth_granted=COALESCE(?,notification_channels.auth_granted)").bind(&name).bind(q.enabled).bind(q.file_saved).bind(sealed).bind(q.auth_granted).bind(q.auth_granted).execute(&mut *tx).await?;
-    } else if sqlx::query("UPDATE notification_channels SET enabled=?,file_saved=?,auth_granted=COALESCE(?,auth_granted) WHERE name=?")
+        let updated = db::query("UPDATE notification_channels SET enabled=?,file_saved=?,config=?,auth_granted=COALESCE(?,auth_granted) WHERE name=?")
+            .bind(q.enabled).bind(q.file_saved).bind(&sealed).bind(q.auth_granted).bind(&name).execute(&mut tx).await?;
+        if updated.rows_affected()==0 {
+            db::query("INSERT INTO notification_channels(name,enabled,file_saved,config,auth_granted) VALUES (?,?,?,?,?)")
+                .bind(&name).bind(q.enabled).bind(q.file_saved).bind(sealed).bind(q.auth_granted.unwrap_or_default()).execute(&mut tx).await?;
+        }
+    } else if db::query("UPDATE notification_channels SET enabled=?,file_saved=?,auth_granted=COALESCE(?,auth_granted) WHERE name=?")
         .bind(q.enabled)
         .bind(q.file_saved)
         .bind(q.auth_granted)
         .bind(&name)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await?
         .rows_affected()
         != 1
@@ -161,12 +167,10 @@ async fn save(
         return Err(bad("请先输入通道配置"));
     }
     if cleared || !q.enabled {
-        sqlx::query(
-            "UPDATE deliveries SET status='cancelled' WHERE channel=? AND status='pending'",
-        )
-        .bind(&name)
-        .execute(&mut *tx)
-        .await?;
+        db::query("UPDATE deliveries SET status='cancelled' WHERE channel=? AND status='pending'")
+            .bind(&name)
+            .execute(&mut tx)
+            .await?;
     }
     tx.commit().await?;
     Ok(done())
@@ -175,13 +179,13 @@ async fn test(State(a): State<App>, h: HeaderMap, Path(name): Path<String>) -> R
     same_origin(&a, &h)?;
     admin(&a, &h).await?;
     channel(&name)?;
-    if sqlx::query("INSERT INTO deliveries(channel,operation,test,event) SELECT name,?,1,'test' FROM notification_channels WHERE name=? AND enabled=1").bind(token()).bind(name).execute(&a.db).await?.rows_affected()!=1 {return Err(bad("请先配置并启用通道"));}
+    if db::query("INSERT INTO deliveries(channel,operation,test,event,next_at) SELECT name,?,1,'test',? FROM notification_channels WHERE name=? AND enabled=1").bind(token()).bind(db::now()).bind(name).execute(&a.db).await?.rows_affected()!=1 {return Err(bad("请先配置并启用通道"));}
     Ok(done())
 }
 async fn retry(State(a): State<App>, h: HeaderMap, Path(id): Path<i64>) -> Result<Json<Value>> {
     same_origin(&a, &h)?;
     admin(&a, &h).await?;
-    if sqlx::query("UPDATE deliveries SET status='pending',attempts=0,next_at=unixepoch() WHERE id=? AND status='failed' AND channel IN (SELECT name FROM notification_channels WHERE enabled=1)").bind(id).execute(&a.db).await?.rows_affected()!=1 {return Err(missing());}
+    if db::query("UPDATE deliveries SET status='pending',attempts=0,next_at=? WHERE id=? AND status='failed' AND channel IN (SELECT name FROM notification_channels WHERE enabled=1)").bind(db::now()).bind(id).execute(&a.db).await?.rows_affected()!=1 {return Err(missing());}
     Ok(done())
 }
 pub enum Event {
@@ -189,13 +193,13 @@ pub enum Event {
     AuthGranted,
 }
 
-pub async fn enqueue(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, event: Event, operation: &str) {
+pub async fn enqueue(tx: &mut db::Transaction, event: Event, operation: &str) {
     let event = match event {
         Event::FileSaved => "file_saved",
         Event::AuthGranted => "auth_granted",
     };
-    if sqlx::query("INSERT OR IGNORE INTO deliveries(channel,operation,event) SELECT name,?,? FROM notification_channels WHERE enabled=1 AND CASE ? WHEN 'file_saved' THEN file_saved WHEN 'auth_granted' THEN auth_granted ELSE 0 END")
-        .bind(operation).bind(event).bind(event).execute(&mut **tx).await.is_err() {
+    if db::query("INSERT INTO deliveries(channel,operation,event,next_at) SELECT c.name,?,?,? FROM notification_channels c WHERE c.enabled=1 AND CASE ? WHEN 'file_saved' THEN c.file_saved WHEN 'auth_granted' THEN c.auth_granted ELSE 0 END AND NOT EXISTS(SELECT 1 FROM deliveries d WHERE d.channel=c.name AND d.operation=?)")
+        .bind(operation).bind(event).bind(db::now()).bind(event).bind(operation).execute(&mut *tx).await.is_err() {
         tracing::warn!(event, "Notification could not be queued");
     }
 }
@@ -210,7 +214,7 @@ pub async fn worker(a: App, client: reqwest::Client) {
     }
 }
 async fn tick(a: &App, client: &reqwest::Client) -> Result<()> {
-    let candidate:Option<(i64,String,i64,String,bool,String)>=sqlx::query_as("SELECT d.id,d.channel,d.attempts,c.config,d.test,d.event FROM deliveries d JOIN notification_channels c ON c.name=d.channel WHERE d.status='pending' AND d.next_at<=unixepoch() AND c.enabled=1 ORDER BY d.next_at,d.id LIMIT 1").fetch_optional(&a.db).await?;
+    let candidate:Option<(i64,String,i64,String,bool,String)>=db::query_as("SELECT d.id,d.channel,d.attempts,c.config,d.test,d.event FROM deliveries d JOIN notification_channels c ON c.name=d.channel WHERE d.status='pending' AND d.next_at<=? AND c.enabled=1 ORDER BY d.next_at,d.id LIMIT 1").bind(db::now()).fetch_optional(&a.db).await?;
     let Some((id, name, attempts, config, test, event)) = candidate else {
         return Ok(());
     };
@@ -235,7 +239,15 @@ async fn tick(a: &App, client: &reqwest::Client) -> Result<()> {
     } else {
         "pending"
     };
-    sqlx::query("UPDATE deliveries SET status=?,attempts=?,next_at=unixepoch()+? WHERE id=? AND status='pending'").bind(status).bind(attempt).bind(5_i64<<attempt).bind(id).execute(&a.db).await?;
+    db::query(
+        "UPDATE deliveries SET status=?,attempts=?,next_at=? WHERE id=? AND status='pending'",
+    )
+    .bind(status)
+    .bind(attempt)
+    .bind(db::now() + (5_i64 << attempt))
+    .bind(id)
+    .execute(&a.db)
+    .await?;
     Ok(())
 }
 async fn send(

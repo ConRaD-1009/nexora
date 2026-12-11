@@ -1,3 +1,4 @@
+use crate::db;
 pub(crate) mod passkeys;
 use crate::api::*;
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
@@ -28,7 +29,7 @@ pub fn routes() -> Router<App> {
 }
 
 pub async fn bootstrap(app: &App) -> Result<()> {
-    if sqlx::query_scalar::<_, i64>("SELECT count(*) FROM users")
+    if db::query_scalar::<i64>("SELECT count(*) FROM users")
         .fetch_one(&app.db)
         .await?
         != 0
@@ -37,8 +38,16 @@ pub async fn bootstrap(app: &App) -> Result<()> {
         return Ok(());
     }
     let code = token();
-    sqlx::query("INSERT INTO enrollment VALUES (?,NULL,unixepoch()+900) ON CONFLICT DO UPDATE SET digest=excluded.digest, expires=excluded.expires")
-        .bind(digest(&code)).execute(&app.db).await?;
+    let mut tx = app.db.write().await?;
+    db::query("DELETE FROM enrollment WHERE user_id IS NULL")
+        .execute(&mut tx)
+        .await?;
+    db::query("INSERT INTO enrollment(digest,user_id,expires) VALUES (?,NULL,?)")
+        .bind(digest(&code))
+        .bind(db::now() + 900)
+        .execute(&mut tx)
+        .await?;
+    tx.commit().await?;
     use std::io::Write;
     let tmp = app.setup_file.with_file_name("setup-code.tmp");
     if tmp.try_exists()? {
@@ -96,12 +105,9 @@ pub type User = (i64, String, String);
 pub fn session_digest(h: &HeaderMap) -> Option<String> {
     cookie(h).map(digest)
 }
-pub async fn session<'e>(
-    db: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
-    sid: &str,
-) -> Result<Option<User>> {
-    Ok(sqlx::query_as("SELECT u.id,u.name,u.role FROM users u JOIN sessions s ON s.user_id=u.id WHERE s.digest=? AND s.expires>unixepoch() AND u.active=1")
-        .bind(sid).fetch_optional(db).await?)
+pub async fn session<'e>(db: impl Into<db::Executor<'e>>, sid: &str) -> Result<Option<User>> {
+    Ok(db::query_as("SELECT u.id,u.name,u.role FROM users u JOIN sessions s ON s.user_id=u.id WHERE s.digest=? AND s.expires>? AND u.active=1")
+        .bind(sid).bind(db::now()).fetch_optional(db).await?)
 }
 pub async fn user(app: &App, h: &HeaderMap) -> Result<User> {
     session(&app.db, &session_digest(h).ok_or_else(denied)?)
@@ -116,7 +122,7 @@ pub async fn admin(app: &App, h: &HeaderMap) -> Result<i64> {
     Ok(id)
 }
 async fn status(State(a): State<App>) -> Result<Json<Value>> {
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM users")
+    let count: i64 = db::query_scalar("SELECT count(*) FROM users")
         .fetch_one(&a.db)
         .await?;
     Ok(Json(json!({"setup_required":count==0})))
@@ -165,29 +171,34 @@ async fn enroll(
 ) -> Result<Json<Value>> {
     same_origin(&a, &h)?;
     let code = digest(&input.code);
-    if !sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM enrollment WHERE digest=? AND expires>unixepoch())",
+    if !db::query_scalar::<bool>(
+        "SELECT EXISTS(SELECT 1 FROM enrollment WHERE digest=? AND expires>?)",
     )
     .bind(&code)
+    .bind(db::now())
     .fetch_one(&a.db)
     .await?
     {
         return Err(denied());
     }
     let password = hash(input.password).await?;
-    let mut tx = a.db.begin().await?;
-    let (target,): (Option<i64>,) = sqlx::query_as(
-        "DELETE FROM enrollment WHERE digest=? AND expires>unixepoch() RETURNING user_id",
-    )
-    .bind(code)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(denied)?;
+    let mut tx = a.db.write().await?;
+    let (target,): (Option<i64>,) =
+        db::query_as("SELECT user_id FROM enrollment WHERE digest=? AND expires>?")
+            .bind(&code)
+            .bind(db::now())
+            .fetch_optional(&mut tx)
+            .await?
+            .ok_or_else(denied)?;
+    db::query("DELETE FROM enrollment WHERE digest=?")
+        .bind(code)
+        .execute(&mut tx)
+        .await?;
     if let Some(id) = target {
-        if sqlx::query("UPDATE users SET password=? WHERE id=? AND active=1")
+        if db::query("UPDATE users SET password=? WHERE id=? AND active=1")
             .bind(password)
             .bind(id)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await?
             .rows_affected()
             != 1
@@ -195,16 +206,16 @@ async fn enroll(
             return Err(denied());
         }
     } else {
-        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM users")
-            .fetch_one(&mut *tx)
+        let count: i64 = db::query_scalar("SELECT count(*) FROM users")
+            .fetch_one(&mut tx)
             .await?;
         if count != 0 {
             return Err(denied());
         }
-        sqlx::query("INSERT INTO users(name,role,password) VALUES (?,'admin',?)")
+        db::query("INSERT INTO users(name,role,password) VALUES (?,'admin',?)")
             .bind(name(input.name.as_deref().unwrap_or_default())?)
             .bind(password)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await?;
     }
     tx.commit().await?;
@@ -252,7 +263,7 @@ async fn login(
     if input.password.len() > 256 {
         return Err(denied());
     }
-    let (id, pw, secret): (i64, String, Option<String>) = sqlx::query_as(
+    let (id, pw, secret): (i64, String, Option<String>) = db::query_as(
         "SELECT id,password,totp FROM users WHERE name=? AND active=1 AND password IS NOT NULL",
     )
     .bind(name(&input.name)?)
@@ -261,9 +272,9 @@ async fn login(
     .ok_or_else(denied)?;
     let current = pw.clone();
     check_password(&a, id, pw, input.password).await?;
-    let mut tx = a.db.begin().await?;
+    let mut tx = a.db.write().await?;
     let raw = token();
-    if sqlx::query("INSERT INTO sessions SELECT ?,id,unixepoch()+? FROM users WHERE id=? AND active=1 AND password=? AND totp IS ?").bind(digest(&raw)).bind(TTL).bind(id).bind(current).bind(&secret).execute(&mut *tx).await?.rows_affected()!=1 {return Err(denied());}
+    if db::query_dialect("INSERT INTO sessions SELECT ?,id,? FROM users WHERE id=? AND active=1 AND password=? AND totp IS ?", "INSERT INTO sessions SELECT ?,id,? FROM users WHERE id=? AND active=1 AND CAST(password AS BINARY)=? AND CAST(totp AS BINARY) <=> ?").bind(digest(&raw)).bind(db::now()+TTL).bind(id).bind(current).bind(&secret).execute(&mut tx).await?.rows_affected()!=1 {return Err(denied());}
     if let Some(secret) = secret {
         let code = input.code.as_deref().ok_or_else(denied)?;
         let secret = String::from_utf8(crate::secrets::open(
@@ -273,18 +284,18 @@ async fn login(
         )?)
         .map_err(|_| internal())?;
         let used = if let Some(step) = otp_step(&otp(&secret, &input.name)?, code)? {
-            sqlx::query("UPDATE users SET last_totp_step=? WHERE id=? AND last_totp_step<?")
+            db::query("UPDATE users SET last_totp_step=? WHERE id=? AND last_totp_step<?")
                 .bind(step)
                 .bind(id)
                 .bind(step)
-                .execute(&mut *tx)
+                .execute(&mut tx)
                 .await?
                 .rows_affected()
         } else {
-            sqlx::query("DELETE FROM recovery_codes WHERE user_id=? AND digest=?")
+            db::query("DELETE FROM recovery_codes WHERE user_id=? AND digest=?")
                 .bind(id)
                 .bind(digest(code))
-                .execute(&mut *tx)
+                .execute(&mut tx)
                 .await?
                 .rows_affected()
         };
@@ -292,25 +303,59 @@ async fn login(
             return Err(denied());
         }
     }
-    sqlx::query("DELETE FROM login_attempts WHERE user_id=?")
+    db::query("DELETE FROM login_attempts WHERE user_id=?")
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await?;
-    sqlx::query("DELETE FROM sessions WHERE expires<=unixepoch()")
-        .execute(&mut *tx)
+    db::query("DELETE FROM sessions WHERE expires<=?")
+        .bind(db::now())
+        .execute(&mut tx)
         .await?;
     tx.commit().await?;
     Ok((set_cookie(&a, &raw, TTL)?, done()))
 }
+/// Reserve an attempt before running the password hash, without holding the write lock during Argon2.
+async fn reserve_login_attempt(a: &App, id: i64) -> Result<()> {
+    let mut tx = a.db.write().await?;
+    let previous: Option<(i64, i64)> =
+        db::query_as("SELECT attempts,expires-? FROM login_attempts WHERE user_id=?")
+            .bind(db::now())
+            .bind(id)
+            .fetch_optional(&mut tx)
+            .await?;
+    match previous {
+        None => {
+            db::query("INSERT INTO login_attempts VALUES (?,1,?)")
+                .bind(id)
+                .bind(db::now() + 300)
+                .execute(&mut tx)
+                .await?;
+        }
+        Some((_, remaining)) if remaining <= 0 => {
+            db::query("UPDATE login_attempts SET attempts=1,expires=? WHERE user_id=?")
+                .bind(db::now() + 300)
+                .bind(id)
+                .execute(&mut tx)
+                .await?;
+        }
+        Some((attempts, _)) if attempts >= 10 => return Err(busy()),
+        Some(_) => {
+            db::query("UPDATE login_attempts SET attempts=attempts+1 WHERE user_id=?")
+                .bind(id)
+                .execute(&mut tx)
+                .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 async fn check_password(a: &App, id: i64, pw: String, password: String) -> Result<()> {
     if password.len() > 256 {
         return Err(denied());
     }
     let slot = HASH_SLOTS.try_acquire().map_err(|_| busy())?;
-    let attempt: Option<i64> = sqlx::query_scalar("INSERT INTO login_attempts VALUES (?,1,unixepoch()+300) ON CONFLICT(user_id) DO UPDATE SET attempts=CASE WHEN expires<=unixepoch() THEN 1 ELSE attempts+1 END,expires=CASE WHEN expires<=unixepoch() THEN unixepoch()+300 ELSE expires END WHERE expires<=unixepoch() OR attempts<10 RETURNING attempts").bind(id).fetch_optional(&a.db).await?;
-    if attempt.is_none() {
-        return Err(busy());
-    }
+    reserve_login_attempt(a, id).await?;
     let verified = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         PasswordHash::new(&pw).is_ok_and(|hash| {
@@ -339,7 +384,7 @@ async fn change_password(
 ) -> Result<(HeaderMap, Json<Value>)> {
     same_origin(&a, &h)?;
     let (id, _, _) = user(&a, &h).await?;
-    let stored: String = sqlx::query_scalar(
+    let stored: String = db::query_scalar(
         "SELECT password FROM users WHERE id=? AND active=1 AND password IS NOT NULL",
     )
     .bind(id)
@@ -348,15 +393,15 @@ async fn change_password(
     .ok_or_else(denied)?;
     check_password(&a, id, stored.clone(), q.current).await?;
     let replacement = hash(q.replacement).await?;
-    let mut tx = a.db.begin().await?;
-    if sqlx::query("UPDATE users SET password=? WHERE id=? AND password=? AND active=1 AND EXISTS(SELECT 1 FROM sessions WHERE user_id=? AND digest=? AND expires>unixepoch())").bind(replacement).bind(id).bind(stored).bind(id).bind(digest(cookie(&h).ok_or_else(denied)?)).execute(&mut *tx).await?.rows_affected()!=1 {return Err(denied());}
-    sqlx::query("DELETE FROM sessions WHERE user_id=?")
+    let mut tx = a.db.write().await?;
+    if db::query("UPDATE users SET password=? WHERE id=? AND password=? AND active=1 AND EXISTS(SELECT 1 FROM sessions WHERE user_id=? AND digest=? AND expires>?)").bind(replacement).bind(id).bind(stored).bind(id).bind(digest(cookie(&h).ok_or_else(denied)?)).bind(db::now()).execute(&mut tx).await?.rows_affected()!=1 {return Err(denied());}
+    db::query("DELETE FROM sessions WHERE user_id=?")
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await?;
-    sqlx::query("DELETE FROM login_attempts WHERE user_id=?")
+    db::query("DELETE FROM login_attempts WHERE user_id=?")
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await?;
     tx.commit().await?;
     Ok((set_cookie(&a, "", 0)?, done()))
@@ -365,7 +410,7 @@ async fn change_password(
 async fn logout(State(a): State<App>, h: HeaderMap) -> Result<(HeaderMap, Json<Value>)> {
     same_origin(&a, &h)?;
     if let Some(raw) = cookie(&h) {
-        sqlx::query("DELETE FROM sessions WHERE digest=?")
+        db::query("DELETE FROM sessions WHERE digest=?")
             .bind(digest(raw))
             .execute(&a.db)
             .await?;
@@ -374,7 +419,7 @@ async fn logout(State(a): State<App>, h: HeaderMap) -> Result<(HeaderMap, Json<V
 }
 async fn me(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>> {
     let (id, name, role) = user(&a, &h).await?;
-    let mfa: bool = sqlx::query_scalar("SELECT totp IS NOT NULL FROM users WHERE id=?")
+    let mfa: bool = db::query_scalar("SELECT totp IS NOT NULL FROM users WHERE id=?")
         .bind(id)
         .fetch_one(&a.db)
         .await?;
@@ -383,7 +428,7 @@ async fn me(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>> {
 async fn revoke(State(a): State<App>, h: HeaderMap) -> Result<(HeaderMap, Json<Value>)> {
     same_origin(&a, &h)?;
     let (id, _, _) = user(&a, &h).await?;
-    sqlx::query("DELETE FROM sessions WHERE user_id=?")
+    db::query("DELETE FROM sessions WHERE user_id=?")
         .bind(id)
         .execute(&a.db)
         .await?;
@@ -392,7 +437,7 @@ async fn revoke(State(a): State<App>, h: HeaderMap) -> Result<(HeaderMap, Json<V
 async fn users(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>> {
     admin(&a, &h).await?;
     let rows: Vec<(i64, String, String, bool)> =
-        sqlx::query_as("SELECT id,name,role,active FROM users ORDER BY id")
+        db::query_as("SELECT id,name,role,active FROM users ORDER BY id")
             .fetch_all(&a.db)
             .await?;
     Ok(Json(json!(
@@ -403,16 +448,17 @@ async fn users(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>> {
             .collect::<Vec<_>>()
     )))
 }
-async fn issue(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, id: i64) -> Result<String> {
+async fn issue(tx: &mut db::Transaction, id: i64) -> Result<String> {
     let code = token();
-    sqlx::query("DELETE FROM enrollment WHERE user_id=?")
+    db::query("DELETE FROM enrollment WHERE user_id=?")
         .bind(id)
-        .execute(&mut **tx)
+        .execute(&mut *tx)
         .await?;
-    sqlx::query("INSERT INTO enrollment VALUES (?,?,unixepoch()+86400)")
+    db::query("INSERT INTO enrollment(digest,user_id,expires) VALUES (?,?,?)")
         .bind(digest(&code))
         .bind(id)
-        .execute(&mut **tx)
+        .bind(db::now() + 86400)
+        .execute(&mut *tx)
         .await?;
     Ok(code)
 }
@@ -427,12 +473,12 @@ async fn invite(
 ) -> Result<Json<Value>> {
     same_origin(&a, &h)?;
     admin(&a, &h).await?;
-    let mut tx = a.db.begin().await?;
-    let id: i64 =
-        sqlx::query_scalar("INSERT INTO users(name,role) VALUES (?,'member') RETURNING id")
-            .bind(name(&input.name)?)
-            .fetch_one(&mut *tx)
-            .await?;
+    let mut tx = a.db.write().await?;
+    let id = db::query("INSERT INTO users(name,role) VALUES (?,'member')")
+        .bind(name(&input.name)?)
+        .execute(&mut tx)
+        .await?
+        .insert_id()?;
     let code = issue(&mut tx, id).await?;
     tx.commit().await?;
     Ok(Json(json!({"code":code})))
@@ -457,8 +503,8 @@ async fn manage(
         "disable" => false,
         _ => return Err(bad("未知操作")),
     };
-    let mut tx = a.db.begin().await?;
-    if sqlx::query("UPDATE users SET active=?,password=NULL,totp=NULL,last_totp_step=-1 WHERE id=? AND role='member'").bind(reset).bind(id).execute(&mut *tx).await?.rows_affected()!=1 {return Err(missing());}
+    let mut tx = a.db.write().await?;
+    if db::query("UPDATE users SET active=?,password=NULL,totp=NULL,last_totp_step=-1 WHERE id=? AND role='member'").bind(reset).bind(id).execute(&mut tx).await?.rows_affected()!=1 {return Err(missing());}
     for query in [
         "DELETE FROM sessions WHERE user_id=?",
         "DELETE FROM enrollment WHERE user_id=?",
@@ -466,7 +512,7 @@ async fn manage(
         "DELETE FROM passkeys WHERE user_id=?",
         "DELETE FROM login_attempts WHERE user_id=?",
     ] {
-        sqlx::query(query).bind(id).execute(&mut *tx).await?;
+        db::query(query).bind(id).execute(&mut tx).await?;
     }
     let result = if reset {
         Json(json!({"code":issue(&mut tx,id).await?}))
@@ -504,8 +550,8 @@ async fn mfa_enable(
         return Err(bad("密钥无效"));
     }
     let step = otp_step(&otp(&input.secret, &name)?, &input.code)?.ok_or_else(denied)?;
-    let mut tx = a.db.begin().await?;
-    if sqlx::query(
+    let mut tx = a.db.write().await?;
+    if db::query(
         "UPDATE users SET totp=?,last_totp_step=? WHERE id=? AND totp IS NULL AND active=1",
     )
     .bind(crate::secrets::seal(
@@ -515,7 +561,7 @@ async fn mfa_enable(
     )?)
     .bind(step)
     .bind(id)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await?
     .rows_affected()
         != 1
@@ -525,17 +571,17 @@ async fn mfa_enable(
     let mut codes = vec![];
     for _ in 0..8 {
         let code = token()[..20].to_owned();
-        sqlx::query("INSERT INTO recovery_codes VALUES (?,?)")
+        db::query("INSERT INTO recovery_codes VALUES (?,?)")
             .bind(digest(&code))
             .bind(id)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await?;
         codes.push(code);
     }
-    sqlx::query("DELETE FROM sessions WHERE user_id=? AND digest<>?")
+    db::query("DELETE FROM sessions WHERE user_id=? AND digest<>?")
         .bind(id)
         .bind(digest(cookie(&h).ok_or_else(denied)?))
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await?;
     tx.commit().await?;
     Ok(Json(json!({"codes":codes})))

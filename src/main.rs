@@ -1,5 +1,6 @@
 mod account;
 mod api;
+mod db;
 mod notifications;
 mod secrets;
 mod tools;
@@ -14,14 +15,8 @@ use axum::{
     routing::{get, get_service},
 };
 use serde::Serialize;
-use sqlx::{
-    migrate::Migrator,
-    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
-};
 use tokio::{net::TcpListener, signal};
 use tower_http::services::{ServeDir, ServeFile};
-
-static MIGRATOR: Migrator = sqlx::migrate!();
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -58,16 +53,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .write(true)
         .open(data_dir.join("instance.lock"))?;
     instance_lock.try_lock().map_err(io::Error::other)?;
-    let database = SqlitePoolOptions::new()
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(data_dir.join("nexora.sqlite3"))
-                .create_if_missing(true)
-                .busy_timeout(std::time::Duration::from_secs(5))
-                .journal_mode(SqliteJournalMode::Wal),
-        )
-        .await?;
-    MIGRATOR.run(&database).await?;
+    let (database, mysql_lease) = db::Pool::open(&data_dir).await?;
 
     let origin = env::var("NEXORA_ORIGIN").unwrap_or_else(|_| {
         url::Url::parse(&format!("http://localhost:{}", listen.port()))
@@ -88,7 +74,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let objects = data_dir.join("objects");
     tokio::fs::create_dir_all(&objects).await?;
-    if !data_dir.join("instance.key").try_exists()? && sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM notification_channels) OR EXISTS(SELECT 1 FROM users WHERE totp IS NOT NULL) OR EXISTS(SELECT 1 FROM authdock_signing)").fetch_one(&database).await? {
+    if !data_dir.join("instance.key").try_exists()? && db::query_scalar::<bool>("SELECT EXISTS(SELECT 1 FROM notification_channels) OR EXISTS(SELECT 1 FROM users WHERE totp IS NOT NULL) OR EXISTS(SELECT 1 FROM authdock_signing)").fetch_one(&database).await? {
         return Err(io::Error::other("Missing instance.key for encrypted data").into());
     }
     let key = load_key(&data_dir)?;
@@ -149,18 +135,34 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .with_state(state);
 
     tracing::info!(address = %listener.local_addr()?, version = env!("CARGO_PKG_VERSION"), "Nexora started");
+    let lease_watch = mysql_lease.clone();
+    let lease_lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shutdown_flag = lease_lost.clone();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            #[cfg(unix)]
-            let result = tokio::select! {
-                result = signal::ctrl_c() => result,
-                _ = terminate.recv() => Ok(()),
+            let lease_failure = async move {
+                match lease_watch {
+                    Some(lease) => lease.lost().await,
+                    None => std::future::pending().await,
+                }
             };
-            #[cfg(not(unix))]
-            let result = signal::ctrl_c().await;
-
-            if let Err(error) = result {
-                tracing::error!(%error, "Failed to listen for shutdown signal");
+            let terminate_signal = async {
+                #[cfg(unix)]
+                let _ = terminate.recv().await;
+                #[cfg(not(unix))]
+                std::future::pending::<()>().await;
+            };
+            tokio::select! {
+                result = signal::ctrl_c() => {
+                    if let Err(error) = result {
+                        tracing::error!(%error, "Failed to listen for shutdown signal");
+                    }
+                },
+                _ = terminate_signal => {},
+                _ = lease_failure => {
+                    shutdown_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    tracing::error!("Lost the MySQL instance lock");
+                },
             }
         })
         .await?;
@@ -168,6 +170,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let _ = worker.await;
     let _pending_file_commit = file_lock.lock().await;
     database.close().await;
+    drop(mysql_lease);
+    if lease_lost.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(io::Error::other("Lost the MySQL instance lock").into());
+    }
     tracing::info!("Nexora stopped");
     Ok(())
 }
@@ -183,7 +189,7 @@ struct Health {
 }
 
 async fn health(State(state): State<api::App>) -> (StatusCode, Json<Health>) {
-    let ready = sqlx::query_scalar::<_, i64>("SELECT id FROM instance WHERE id = 1")
+    let ready = db::query_scalar::<i64>("SELECT id FROM instance WHERE id = 1")
         .fetch_one(&state.db)
         .await
         .is_ok();
