@@ -17,6 +17,7 @@
   --sidebar-width: 224px;
   --topbar-height: 64px;
   --motion-feedback: 120ms;
+  --motion-switch: 240ms;
   --motion-popup: 160ms;
   --motion-drawer: 200ms;
   --motion-enter: ease-out;
@@ -29,6 +30,9 @@
   --color-muted: #475569;
   --color-line: #dce3e8;
   --color-control: #7b8895;
+  --color-switch-off: #919397;
+  --color-switch-on: var(--color-primary);
+  --color-switch-thumb: #fff;
   --color-primary: #0f766e;
   --color-primary-hover: #115e59;
   --color-on-primary: #ffffff;
@@ -57,6 +61,8 @@
   --color-muted: #b6c3cf;
   --color-line: #3c4b55;
   --color-control: #8395a1;
+  --color-switch-off: #6c757e;
+  --color-switch-on: #11877c;
   --color-primary: #75d6c7;
   --color-primary-hover: #a1e5da;
   --color-on-primary: #102824;
@@ -79,6 +85,7 @@
 @media (prefers-reduced-motion: reduce) {
   :root {
     --motion-feedback: 0ms;
+    --motion-switch: 0ms;
     --motion-popup: 0ms;
     --motion-drawer: 0ms;
     --motion-shift: 0px;

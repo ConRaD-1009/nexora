@@ -5,9 +5,13 @@ import { computed, onMounted, ref } from 'vue'
 import { api } from '../api'
 import { errorText } from '../account/types'
 import ConfirmDialog, { type Confirmation } from '../ui/ConfirmDialog.vue'
+import LoadingStatus from '../ui/LoadingStatus.vue'
 import PageHeader from '../ui/PageHeader.vue'
 import SettingsRow from '../ui/SettingsRow.vue'
+import SettingSwitch from '../ui/SettingSwitch.vue'
+import TaskButton from '../ui/TaskButton.vue'
 import TaskFeedback from '../ui/TaskFeedback.vue'
+import UiIcon from '../ui/UiIcon.vue'
 
 const props = defineProps<{ app:'filedock'|'authdock'; readOnly?:boolean }>()
 defineEmits<{ back: [] }>()
@@ -103,14 +107,14 @@ onMounted(() => void run(load))
       <template #action><button type="button" @click="$emit('back')">返回设置</button></template>
     </PageHeader>
     <TaskFeedback :message="error" tone="error" />
-    <TaskFeedback :message="notice" tone="info" />
+    <TaskFeedback :message="notice" tone="success" />
     <section v-if="!loaded" class="panel">
-      <p v-if="busy" role="status">正在获取应用设置…</p>
+      <LoadingStatus v-if="busy">正在获取应用设置…</LoadingStatus>
       <button v-else type="button" @click="run(load)">重新获取应用设置</button>
     </section>
     <template v-else-if="readOnly">
       <section v-if="loaded.storage" class="panel">
-        <h2>储存空间与分发</h2>
+        <h2 class="icon-heading"><UiIcon name="storage" />储存空间与分发</h2>
         <dl class="summary">
           <div><dt>文件库配额</dt><dd class="data-number">{{ loaded.storage.quota_mib }} MiB</dd></div>
           <div><dt>单文件上限</dt><dd class="data-number">{{ loaded.storage.limit_mib }} MiB</dd></div>
@@ -118,7 +122,7 @@ onMounted(() => void run(load))
         </dl>
       </section>
       <section class="panel">
-        <h2>通知</h2>
+        <h2 class="icon-heading"><UiIcon name="bell" />通知</h2>
         <dl class="summary">
           <div><dt>应用通知</dt><dd>{{ loaded.notifications.app_allowed ? '已允许' : '未允许' }}</dd></div>
           <div><dt>{{ events[app] }}</dt><dd>{{ loaded.notifications.event_enabled ? '已启用' : '已停用' }}</dd></div>
@@ -128,41 +132,41 @@ onMounted(() => void run(load))
     </template>
     <form v-else class="stack" @submit.prevent="submit">
       <section v-if="loaded.storage" class="panel">
-        <h2>储存空间与分发</h2>
+        <h2 class="icon-heading"><UiIcon name="storage" />储存空间与分发</h2>
         <SettingsRow label="文件库配额（MiB）" :error="quotaError"
           :hint="'已用 ' + formatSize(loaded.storage.used ?? 0) + '。单文件上限 ' + loaded.storage.limit_mib + ' MiB。'">
           <template #default="{ id, describedBy, invalid }">
-            <input :id="id" v-model.number="quota" data-file-quota type="number" min="1" :max="loaded.storage.max_quota_mib"
+            <input :id="id" v-model.number="quota" data-file-quota type="number" min="1" :max="loaded.storage.max_quota_mib" :disabled="busy"
               required :aria-invalid="invalid" :aria-describedby="describedBy" @input="quotaError = ''" />
           </template>
         </SettingsRow>
         <SettingsRow label="允许公开分发" hint="开启后仍需在文件库手动发布文件后，访客才能下载。">
           <template #default="{ id, describedBy }">
-            <label class="check"><input :id="id" v-model="distribution" type="checkbox" :aria-describedby="describedBy" />{{ distribution ? '允许' : '不允许' }}</label>
+            <SettingSwitch :id="id" v-model="distribution" :disabled="busy" :aria-describedby="describedBy" on-text="允许" off-text="不允许" />
           </template>
         </SettingsRow>
       </section>
       <section class="panel">
-        <h2>通知</h2>
+        <h2 class="icon-heading"><UiIcon name="bell" />通知</h2>
         <p v-if="!loaded.notifications.system_enabled" class="field-hint">系统通知已暂停。可以保存设置，恢复系统通知后才会发送新通知。</p>
         <SettingsRow label="允许此应用发送通知" hint="关闭后，尚未发送的应用通知会取消。">
           <template #default="{ id, describedBy }">
-            <label class="check"><input :id="id" v-model="allowed" type="checkbox" :aria-describedby="describedBy" />{{ allowed ? '允许' : '不允许' }}</label>
+            <SettingSwitch :id="id" v-model="allowed" :disabled="busy" :aria-describedby="describedBy" on-text="允许" off-text="不允许" />
           </template>
         </SettingsRow>
         <SettingsRow :label="events[app]" hint="选择是否通知这类事件。关闭应用通知时保留此选择。">
           <template #default="{ id, describedBy }">
-            <label class="check"><input :id="id" v-model="event" type="checkbox" :disabled="!allowed" :aria-describedby="describedBy" />{{ event ? '发送' : '不发送' }}</label>
+            <SettingSwitch :id="id" v-model="event" :disabled="!allowed || busy" :aria-describedby="describedBy" on-text="发送" off-text="不发送" />
           </template>
         </SettingsRow>
-        <fieldset v-if="loaded.notifications.channels.length" class="settings-fieldset" :disabled="!allowed || !event">
+        <fieldset v-if="loaded.notifications.channels.length" class="settings-fieldset" :disabled="busy || !allowed || !event">
           <legend>投递通道</legend>
           <label v-for="channel in loaded.notifications.channels" :key="channel.name" class="check">
             <input v-model="selected" type="checkbox" :value="channel.name" />{{ channels[channel.name] }}{{ channel.enabled ? '' : '（已停用）' }}
           </label>
         </fieldset>
         <p v-else class="field-hint">尚未配置投递通道。请在「系统设置 → 通知」中配置。</p>
-        <div class="actions"><button type="submit" class="primary" :disabled="!dirty || busy">保存应用设置</button></div>
+        <div class="actions"><TaskButton type="submit" class="primary" :pending="busy" pending-text="正在保存…" :disabled="!dirty">保存应用设置</TaskButton></div>
       </section>
     </form>
     <ConfirmDialog v-if="!readOnly" :request="confirmation" @confirm="confirmation = null; void save()" @dismiss="confirmation = null" />

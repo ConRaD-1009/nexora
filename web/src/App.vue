@@ -17,6 +17,7 @@ import OperationRecords from './operations/OperationRecords.vue'
 import SystemLogs from './operations/SystemLogs.vue'
 import AppShell from './ui/AppShell.vue'
 import type { NavGroup } from './ui/NavigationList.vue'
+import LoadingStatus from './ui/LoadingStatus.vue'
 import PageHeader from './ui/PageHeader.vue'
 import StatusBadge from './ui/StatusBadge.vue'
 import SettingsIndex from './settings/SettingsIndex.vue'
@@ -177,7 +178,7 @@ onBeforeUnmount(() => window.removeEventListener('popstate', onPopstate))
     <template v-if="!current">
       <section v-if="loading || startupFailed" class="panel auth">
         <PageHeader :title="loading ? '正在连接 Nexora' : '暂时无法连接'" />
-        <p v-if="loading" role="status">正在检查此实例的账户状态…</p>
+        <LoadingStatus v-if="loading">正在检查此实例的账户状态…</LoadingStatus>
         <button v-else class="primary" @click="initialize">重新连接</button>
       </section>
       <AuthFlow v-else :setup="setup" :notice="notice" @authenticated="authenticated" @setup-complete="setup = false" />
@@ -196,7 +197,7 @@ onBeforeUnmount(() => window.removeEventListener('popstate', onPopstate))
           <div class="card-heading"><span class="card-symbol"><UiIcon name="pulse" /></span><div><h2>服务状态</h2><p class="muted">当前 Nexora 实例的运行情况。</p></div></div>
           <dl class="summary service-summary">
             <div><dt>服务版本</dt><dd class="data-number">{{ health?.version ?? '未知' }}</dd></div>
-            <div><dt>健康状态</dt><dd role="status"><StatusBadge :tone="healthText === '正常' ? 'success' : healthText === '暂不可用' ? 'warning' : 'neutral'">{{ checkingHealth ? '正在获取状态' : healthText }}</StatusBadge></dd></div>
+            <div><dt>健康状态</dt><dd role="status"><StatusBadge :pending="checkingHealth" :tone="healthText === '正常' ? 'success' : healthText === '暂不可用' ? 'warning' : 'neutral'">{{ checkingHealth ? '正在获取状态' : healthText }}</StatusBadge></dd></div>
           </dl>
           <div v-if="healthText !== '正常'" class="actions">
             <button class="plain" :disabled="checkingHealth" @click="loadHealth">重新获取状态</button>

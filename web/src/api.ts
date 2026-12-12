@@ -13,6 +13,10 @@ export async function api<T = unknown>(path: string, method = 'GET', data?: unkn
     method, cache: 'no-store',
     headers: data === undefined || raw ? undefined : { 'Content-Type': 'application/json' },
     body: data === undefined ? undefined : raw ? data : JSON.stringify(data),
+  }).catch(() => {
+    throw new Error(method === 'GET'
+      ? '无法连接 Nexora，请检查网络后重试。'
+      : '连接中断，无法确认操作结果。请在恢复连接后核对当前状态。')
   })
   if (!response.ok) {
     const detail = await response.json().catch(() => ({}))

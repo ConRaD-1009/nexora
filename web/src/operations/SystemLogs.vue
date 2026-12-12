@@ -7,6 +7,7 @@ import PageHeader from '../ui/PageHeader.vue'
 import StatusBadge from '../ui/StatusBadge.vue'
 import TaskFeedback from '../ui/TaskFeedback.vue'
 import UiIcon from '../ui/UiIcon.vue'
+import UiSpinner from '../ui/UiSpinner.vue'
 
 const emit = defineEmits<{ back: [] }>()
 const levels = { info:'信息', warning:'警告', error:'错误' }
@@ -171,7 +172,7 @@ onMounted(() => void begin(applied.value))
             <h2 id="log-results-title">日志记录</h2>
             <p class="muted log-query-summary">{{ selectedFilters }} · 最新优先 · {{ localTime }}</p>
           </div>
-          <span class="muted data-number" role="status">{{ announcement }}</span>
+          <span class="muted data-number log-status" role="status"><UiSpinner v-if="busy" />{{ announcement }}</span>
         </header>
         <div v-if="failure" class="log-result-feedback">
           <TaskFeedback :message="failure" tone="error" />
@@ -202,7 +203,7 @@ onMounted(() => void begin(applied.value))
                   <button :id="'log-message-' + item.id" type="button" class="log-toggle" :aria-expanded="expanded === item.id"
                     :aria-controls="expanded === item.id ? 'log-detail-' + item.id : undefined"
                     @click="expanded = expanded === item.id ? undefined : item.id">
-                    <span>{{ item.summary }}</span><UiIcon :name="expanded === item.id ? 'down' : 'chevron'" />
+                    <span>{{ item.summary }}</span><UiIcon name="chevron" />
                   </button>
                 </td>
               </tr>

@@ -7,6 +7,7 @@ import { errorText } from '../account/types'
 import ConfirmDialog, { type Confirmation } from '../ui/ConfirmDialog.vue'
 import PageHeader from '../ui/PageHeader.vue'
 import SettingsRow from '../ui/SettingsRow.vue'
+import SettingSwitch from '../ui/SettingSwitch.vue'
 import StatusBadge from '../ui/StatusBadge.vue'
 import TaskFeedback from '../ui/TaskFeedback.vue'
 
@@ -157,11 +158,11 @@ onUnmounted(() => window.clearInterval(poll))
   <PageHeader title="软件升级" description="从仓库检查发布，或上传签名的 Debian 安装包。仅支持升级。" />
   <div class="stack">
     <TaskFeedback :message="error" tone="error" />
-    <TaskFeedback :message="busy || (refreshingAfterRestart ? '正在等待服务重新连通…' : notice)" tone="info" />
-    <section v-if="!state" class="panel">
-      <button v-if="!busy" type="button" @click="run('正在获取升级设置…', () => load(true))">重新获取升级设置</button>
+    <TaskFeedback :pending="!!busy || refreshingAfterRestart" :message="busy || (refreshingAfterRestart ? '正在等待服务重新连通…' : notice)" tone="info" />
+    <section v-if="!state && !busy" class="panel">
+      <button type="button" @click="run('正在获取升级设置…', () => load(true))">重新获取升级设置</button>
     </section>
-    <template v-else>
+    <template v-else-if="state">
       <section class="panel">
         <h2>版本与安装状态</h2>
         <dl class="summary">
@@ -169,7 +170,7 @@ onUnmounted(() => window.clearInterval(poll))
           <div><dt>最近检查</dt><dd>{{ state.checked_at ? time(state.checked_at) : '尚未检查' }}</dd></div>
         </dl>
         <p v-if="!state.install_available" class="field-hint">网页安装需要 Debian 软件包、systemd 升级服务和可信发布公钥。</p>
-        <p v-if="state.pending || queued" role="status"><StatusBadge tone="warning">安装请求处理中</StatusBadge></p>
+        <p v-if="state.pending || queued" role="status"><StatusBadge tone="warning" :pending="!refreshingAfterRestart && !busy">安装请求处理中</StatusBadge></p>
         <p v-else-if="state.result" role="status">
           <StatusBadge :tone="state.result.outcome === 'installed' ? 'success' : 'error'">{{ resultLabels[state.result.outcome] }}</StatusBadge>
           <span class="muted"> {{ state.result.version || '' }} · {{ time(state.result.finished_at) }}</span>
@@ -203,14 +204,17 @@ onUnmounted(() => window.clearInterval(poll))
             </template>
           </SettingsRow>
           <SettingsRow label="定时检查">
-            <template #default="{id}"><label class="check"><input :id="id" v-model="form.auto_check" type="checkbox" @change="form.auto_install = form.auto_check && form.auto_install" />{{ form.auto_check ? '已开启' : '已关闭' }}</label></template>
+            <template #default="{id}">
+              <SettingSwitch :id="id" v-model="form.auto_check" :disabled="locked" @update:model-value="value => { if (!value) form.auto_install = false }" />
+            </template>
           </SettingsRow>
           <SettingsRow v-if="form.auto_check" label="检查间隔（小时）" hint="请输入 1 至 168 之间的整数。">
             <template #default="{id, describedBy}"><input :id="id" v-model.number="form.check_hours" :aria-describedby="describedBy" type="number" min="1" max="168" required /></template>
           </SettingsRow>
           <SettingsRow v-if="form.auto_check" label="发现新版本时自动安装" hint="签名验证通过后安装，服务会短暂中断。未开启时，仅检查版本。">
             <template #default="{id, describedBy}">
-              <label class="check"><input :id="id" v-model="form.auto_install" :aria-describedby="describedBy" :disabled="!state.install_available && !form.auto_install" type="checkbox" />{{ form.auto_install ? '自动安装' : '不自动安装' }}</label>
+              <SettingSwitch :id="id" v-model="form.auto_install" :aria-describedby="describedBy"
+                :disabled="locked || (!state.install_available && !form.auto_install)" on-text="自动安装" off-text="不自动安装" />
             </template>
           </SettingsRow>
           <div class="actions"><button class="primary" type="submit" :disabled="locked || !changed">保存升级设置</button></div>

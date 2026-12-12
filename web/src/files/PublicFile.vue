@@ -5,6 +5,8 @@ import { onMounted, ref } from 'vue'
 import { api } from '../api'
 import AppShell from '../ui/AppShell.vue'
 import PageHeader from '../ui/PageHeader.vue'
+import UiIcon from '../ui/UiIcon.vue'
+import FileSymbol from './FileSymbol.vue'
 import { displaySize } from './types'
 
 const id = location.pathname.split('/').at(-1) ?? ''
@@ -21,11 +23,14 @@ onMounted(async () => {
 <template>
   <AppShell :authenticated="false" :groups="[]" current="" title="公开下载">
     <section class="panel public-file">
-      <PageHeader :title="loading ? '正在加载文件' : file ? '公开下载' : '文件不可用'" />
+      <PageHeader :pending="loading" :title="loading ? '正在加载文件' : file ? '公开下载' : '文件不可用'" />
       <template v-if="file">
-        <p class="public-filename"><strong>{{ file.name }}</strong></p>
-        <p class="data-number muted">{{ displaySize(file.bytes) }}</p>
-        <a class="button-link primary" :href="'/public/files/' + id" download>下载文件</a>
+        <div class="file-preview">
+          <FileSymbol :name="file.name" />
+          <strong>{{ file.name }}</strong>
+          <span class="data-number muted">{{ displaySize(file.bytes) }}</span>
+        </div>
+        <a class="button-link primary" :href="'/public/files/' + id" download><UiIcon name="download" />下载文件</a>
       </template>
     </section>
   </AppShell>

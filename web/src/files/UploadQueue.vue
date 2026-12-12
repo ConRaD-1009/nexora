@@ -51,7 +51,8 @@ const phases = {
           <p v-if="item.error" class="field-error">{{ item.error }}</p>
         </div>
         <div class="actions">
-          <StatusBadge :tone="item.phase === 'saved' ? 'success' : item.phase === 'failed' ? 'error' : item.phase === 'committing' ? 'info' : 'neutral'">{{ phases[item.phase] }}</StatusBadge>
+          <StatusBadge :pending="item.phase === 'preparing' || item.phase === 'committing'"
+            :tone="item.phase === 'saved' ? 'success' : item.phase === 'failed' ? 'error' : item.phase === 'committing' ? 'info' : 'neutral'">{{ phases[item.phase] }}</StatusBadge>
           <button v-if="['queued', 'preparing', 'sending'].includes(item.phase)" type="button" :aria-label="'取消上传 ' + item.path" @click="$emit('cancel', item)">取消</button>
           <button v-if="item.file && ['failed', 'cancelled'].includes(item.phase)" type="button" :aria-label="'重试 ' + item.path" @click="$emit('retry', item)">重试</button>
         </div>

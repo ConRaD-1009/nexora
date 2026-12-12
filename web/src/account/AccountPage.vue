@@ -154,7 +154,7 @@ onMounted(() => void run(async () => {
 </script>
 
 <template>
-  <PageHeader title="个人账户" description="管理登录方式、通行密钥和已登录会话。" />
+  <PageHeader title="个人账户" :pending="busy" description="管理登录方式、通行密钥和已登录会话。" />
   <TaskFeedback :message="error" tone="error" />
   <TaskFeedback :message="message" tone="success" />
   <div class="account-grid">

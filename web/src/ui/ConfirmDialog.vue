@@ -10,12 +10,16 @@ const props = defineProps<{ request: Confirmation | null }>()
 const emit = defineEmits<{ confirm: []; dismiss: [] }>()
 const dialog = ref<HTMLDialogElement>()
 const cancel = ref<HTMLButtonElement>()
+// 退场期间只保留文案，避免关闭时弹框先缩成空白方块。
+const content = ref<Confirmation>()
 const id = useId()
 let trigger: HTMLElement | null = null
 
 // 等待模态内容渲染后把焦点交给取消按钮，关闭时尽量回到原触发位置。
 watch(() => props.request, async (request) => {
   if (request) {
+    const { title, detail, action } = request
+    content.value = { title, detail, action }
     trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null
     await nextTick()
     if (!props.request || !dialog.value) return
@@ -40,12 +44,12 @@ onBeforeUnmount(() => {
 
 <template>
   <dialog ref="dialog" class="confirm-dialog overlay" :aria-labelledby="id" :aria-describedby="id + '-detail'" @cancel.prevent="emit('dismiss')">
-    <template v-if="request">
-      <h2 :id="id">{{ request.title }}</h2>
-      <p :id="id + '-detail'">{{ request.detail }}</p>
+    <template v-if="content">
+      <h2 :id="id">{{ content.title }}</h2>
+      <p :id="id + '-detail'">{{ content.detail }}</p>
       <div class="actions">
         <button ref="cancel" type="button" @click="emit('dismiss')">取消</button>
-        <button type="button" class="danger-fill" @click="emit('confirm')">{{ request.action }}</button>
+        <button type="button" class="danger-fill" @click="emit('confirm')">{{ content.action }}</button>
       </div>
     </template>
   </dialog>

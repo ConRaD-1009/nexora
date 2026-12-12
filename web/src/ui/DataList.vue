@@ -6,6 +6,7 @@ defineProps<{ label: string; empty?: boolean; emptyText?: string }>()
 
 <template>
   <div v-if="empty" class="empty-state">
+    <slot name="empty-icon" />
     <p>{{ emptyText ?? '还没有记录。' }}</p>
     <slot name="empty-action" />
   </div>

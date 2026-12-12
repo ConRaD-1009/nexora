@@ -6,8 +6,11 @@ import { api } from './api'
 import ConfirmDialog, { type Confirmation } from './ui/ConfirmDialog.vue'
 import DataList from './ui/DataList.vue'
 import FieldHelp from './ui/FieldHelp.vue'
+import LoadingStatus from './ui/LoadingStatus.vue'
+import SettingSwitch from './ui/SettingSwitch.vue'
 import SettingsRow from './ui/SettingsRow.vue'
 import StatusBadge from './ui/StatusBadge.vue'
+import TaskButton from './ui/TaskButton.vue'
 import TaskFeedback from './ui/TaskFeedback.vue'
 
 const names = ['bark', 'webhook', 'smtp'] as const
@@ -59,7 +62,9 @@ const channels = ref<Channel[]>([])
 const deliveries = ref<Delivery[]>([])
 const error = ref('')
 const message = ref('')
-const busy = ref(false)
+type Action = 'load' | 'system' | 'refresh' | `save-${Name}` | `test-${Name}` | number
+const pending = ref<Action>()
+const busy = computed(() => pending.value !== undefined)
 const loaded = ref(false)
 const systemEnabled = ref(false)
 const systemDraft = ref(false)
@@ -138,14 +143,14 @@ async function load(initial = false) {
   deliveries.value = data.deliveries
   if (initial) { names.forEach(syncDraft); loaded.value = true }
 }
-async function run(job: () => Promise<void>) {
+async function run(action: Action, job: () => Promise<void>) {
   if (busy.value) return
-  busy.value = true
+  pending.value = action
   error.value = ''
   message.value = ''
   try { await job() }
   catch (reason) { error.value = reason instanceof Error ? reason.message : '操作失败，请重试。' }
-  finally { busy.value = false }
+  finally { pending.value = undefined }
 }
 // 只有选择替换时才发送新凭据；保留模式不填充已有凭据。
 async function save(name: Name, clear = false) {
@@ -163,16 +168,16 @@ function submit() {
   const name = selected.value
   if (form.value.mode === 'clear') {
     confirmation.value = {name,title:`清除 ${labels[name]} 配置？`,detail:'发送目标与凭据将清除，通道停用，待发送的投递将取消。',action:'清除配置'}
-  } else void run(() => save(name))
+  } else void run(`save-${name}`, () => save(name))
 }
 function confirmClear() {
   const prompt = confirmation.value
   confirmation.value = null
-  if (prompt) void run(() => save(prompt.name, true))
+  if (prompt) void run(`save-${prompt.name}`, () => save(prompt.name, true))
 }
 function saveSystem() {
   if (systemDraft.value === systemEnabled.value) return
-  void run(async () => {
+  void run('system', async () => {
     const next = systemDraft.value
     await api('system/notifications/preferences', 'PUT', {enabled:next})
     systemEnabled.value = next
@@ -184,7 +189,7 @@ function saveSystem() {
 function test() {
   const name = selected.value
   if (!systemEnabled.value || dirty.value || pendingTest.value || !active(name)) return
-  void run(async () => {
+  void run(`test-${name}`, async () => {
     await api('system/notifications/' + name + '/test', 'POST')
     message.value = '测试通知已入队。'
     await load()
@@ -192,7 +197,7 @@ function test() {
 }
 function retry(item: Delivery) {
   if (!systemEnabled.value || item.status !== 'failed' || !active(item.channel)) return
-  void run(async () => {
+  void run(item.id, async () => {
     await api('system/notifications/deliveries/' + item.id + '/retry', 'POST')
     await load()
     message.value = '已重新加入投递队列。'
@@ -201,7 +206,7 @@ function retry(item: Delivery) {
 const eventLabel = (item: Delivery) => item.test ? '测试通知' : item.event === 'auth_granted' ? 'AuthDock 交互式授权成功' : 'FileDock 文件保存成功'
 let refresh: number | undefined
 onMounted(() => {
-  void run(async () => {
+  void run('load', async () => {
     await load(true)
     const id = new URLSearchParams(location.search).get('delivery')
     if (id && /^\d+$/.test(id)) {
@@ -221,8 +226,8 @@ onUnmounted(() => window.clearInterval(refresh))
     <TaskFeedback :message="error" tone="error" />
     <TaskFeedback :message="message" tone="info" />
     <section v-if="!loaded" class="panel">
-      <p>{{ busy ? '正在获取通知设置…' : '无法获取通知设置。' }}</p>
-      <button v-if="!busy" type="button" @click="run(() => load(true))">重新获取通知设置</button>
+      <LoadingStatus v-if="busy">正在获取通知设置…</LoadingStatus>
+      <button v-else type="button" @click="run('load', () => load(true))">重新获取通知设置</button>
     </section>
     <template v-else>
       <section class="panel">
@@ -230,10 +235,11 @@ onUnmounted(() => window.clearInterval(refresh))
         <form @submit.prevent="saveSystem">
           <SettingsRow label="允许系统发送通知" hint="关闭会取消待发送通知，不会清除通道配置。已开始发送的通知可能继续投递。">
             <template #default="{ id, describedBy }">
-              <label class="check"><input :id="id" v-model="systemDraft" type="checkbox" :aria-describedby="describedBy" />{{ systemDraft ? '允许' : '暂停' }}</label>
+              <SettingSwitch :id="id" v-model="systemDraft" :disabled="pending === 'system'"
+                :aria-describedby="describedBy" on-text="允许" off-text="暂停" />
             </template>
           </SettingsRow>
-          <div class="actions"><button type="submit" class="primary" :disabled="busy || systemDraft === systemEnabled">保存通知总开关</button></div>
+          <div class="actions"><TaskButton type="submit" class="primary" :pending="pending === 'system'" pending-text="正在保存…" :disabled="busy || systemDraft === systemEnabled">保存通知总开关</TaskButton></div>
         </form>
       </section>
       <div class="notification-tabs" role="tablist" aria-label="通知通道" @keydown="shiftTab">
@@ -249,7 +255,9 @@ onUnmounted(() => window.clearInterval(refresh))
         <h2>{{ labels[selected] }} 配置</h2>
         <form :key="selected" novalidate @submit.prevent="submit">
           <SettingsRow label="启用通道" help="开启后，通道按已保存的配置接收所选事件。">
-            <template #default="{ id }"><div class="check"><input :id="id" v-model="form.enabled" type="checkbox" @keydown.enter.prevent="enterToggle" /></div></template>
+            <template #default="{ id }">
+              <SettingSwitch :id="id" v-model="form.enabled" :disabled="pending === 'save-' + selected" on-text="启用" off-text="停用" />
+            </template>
           </SettingsRow>
           <SettingsRow label="发送目标" help="目标和凭据一起加密保存，普通概览不会回显。">
             <template #default="{ id }">
@@ -282,8 +290,9 @@ onUnmounted(() => window.clearInterval(refresh))
           <p class="field-hint">发送哪些事件，请在对应的「应用设置」中选择。</p>
           <div class="notification-save">
             <div class="actions">
-              <button type="submit" class="primary" :disabled="busy || !dirty">保存更改</button>
-              <button type="button" :disabled="busy || !systemEnabled || dirty || !channel?.enabled || pendingTest" @click="test">测试发送</button>
+              <TaskButton type="submit" class="primary" :pending="pending === 'save-' + selected" pending-text="保存中" :disabled="busy || !dirty">保存更改</TaskButton>
+              <TaskButton type="button" :pending="pending === 'test-' + selected" pending-text="提交中"
+                :disabled="busy || !systemEnabled || dirty || !channel?.enabled || pendingTest" @click="test">测试发送</TaskButton>
               <FieldHelp label="了解测试发送" text="使用已保存的设置发送一条测试通知。通道接受后，设备或邮箱仍可能延迟收到。" />
             </div>
             <p v-if="!systemEnabled" class="field-hint">恢复系统通知后才能测试发送。</p>
@@ -298,7 +307,7 @@ onUnmounted(() => window.clearInterval(refresh))
       <section class="panel notification-records">
         <div class="split">
           <div><h2>最近投递</h2><p class="muted">通道已接受不代表设备或邮箱已收到。</p></div>
-          <button type="button" :disabled="busy" @click="run(() => load())">刷新记录</button>
+          <TaskButton type="button" :pending="pending === 'refresh'" pending-text="刷新中" :disabled="busy" @click="run('refresh', () => load())">刷新记录</TaskButton>
         </div>
         <div v-if="deliveries.length" class="delivery-grid delivery-labels" aria-hidden="true"><span>时间</span><span>通道</span><span>事件</span><span>状态</span><span>操作</span></div>
         <DataList label="最近投递" :empty="!deliveries.length" empty-text="还没有投递记录。">
@@ -307,7 +316,7 @@ onUnmounted(() => window.clearInterval(refresh))
             <small v-else>未记录时间</small>
             <strong>{{ labels[item.channel] }}</strong>
             <span>{{ eventLabel(item) }}</span>
-            <StatusBadge :tone="tones[item.status]">{{ statusLabels[item.status] }}</StatusBadge>
+            <StatusBadge :tone="tones[item.status]" :pending="pending === item.id">{{ pending === item.id ? '正在重试' : statusLabels[item.status] }}</StatusBadge>
             <div class="delivery-actions actions">
               <button v-if="systemEnabled && item.status === 'failed' && active(item.channel)" type="button" :disabled="busy" @click="retry(item)">重试</button>
             </div>

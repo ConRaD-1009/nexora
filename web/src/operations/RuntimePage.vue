@@ -3,6 +3,7 @@
 
 import { onMounted, ref } from 'vue'
 import { api, ApiError } from '../api'
+import LoadingStatus from '../ui/LoadingStatus.vue'
 import PageHeader from '../ui/PageHeader.vue'
 import SettingsRow from '../ui/SettingsRow.vue'
 import StatusBadge from '../ui/StatusBadge.vue'
@@ -34,12 +35,12 @@ onMounted(() => void load())
     <section class="panel"><button class="primary" @click="emit('back')">返回工作台</button></section>
   </template>
   <template v-else>
-    <PageHeader :title="backup ? '备份与恢复' : '运行状态'"
+    <PageHeader :title="backup ? '备份与恢复' : '运行状态'" :pending="loading && !!state"
       :description="backup ? '记录如何在主机上进行离线备份和恢复。' : '从当前实例读取服务版本、健康和主机配置。'">
       <template #action><button type="button" :disabled="loading" @click="load">重新获取状态</button></template>
     </PageHeader>
     <TaskFeedback :message="error" tone="error" />
-    <p v-if="loading && !state" role="status">正在获取运行信息…</p>
+    <LoadingStatus v-if="loading && !state">正在获取运行信息…</LoadingStatus>
     <template v-if="state">
       <template v-if="!backup">
         <section class="panel operations-section">

@@ -7,6 +7,7 @@ import AuthFlow from '../account/AuthFlow.vue'
 import AppShell from '../ui/AppShell.vue'
 import PageHeader from '../ui/PageHeader.vue'
 import TaskFeedback from '../ui/TaskFeedback.vue'
+import UiIcon from '../ui/UiIcon.vue'
 
 type Request = { application:string; profile:boolean; user:{id:number;name:string}|null }
 const interaction = 'authdock/interaction/' + encodeURIComponent(location.pathname.split('/').at(-1) ?? '')
@@ -70,11 +71,18 @@ onMounted(() => void prepare())
   <AppShell :authenticated="false" :groups="[]" current="" title="应用登录">
     <AuthFlow v-if="signIn" :setup="false" :notice="notice || '请登录 Nexora，再确认应用请求。'" @authenticated="prepare" />
     <section v-else class="panel consent-panel">
-      <PageHeader :title="consent ? '确认应用授权' : problem ? '无法继续授权' : '正在获取授权请求'" />
+      <PageHeader :pending="busy" :title="consent ? '确认应用授权' : problem ? '无法继续授权' : '正在获取授权请求'" />
       <template v-if="consent">
-        <p><strong>{{ consent.application }}</strong> 想使用你的 Nexora 账号 <strong>{{ consent.user?.name }}</strong> 登录。</p>
+        <div class="consent-client">
+          <span class="card-symbol"><UiIcon name="apps" /></span>
+          <div class="collection-name"><strong>{{ consent.application }}</strong><small>登录账号 · {{ consent.user?.name }}</small></div>
+        </div>
+        <p>此应用请求读取以下信息</p>
         <dl class="consent-scopes">
-          <div v-for="scope in (consent.profile ? ['openid','profile'] : ['openid'])" :key="scope"><dt>{{ descriptions[scope]?.title }}</dt><dd>{{ descriptions[scope]?.description }}</dd></div>
+          <div v-for="scope in (consent.profile ? ['openid','profile'] : ['openid'])" :key="scope">
+            <dt class="icon-heading"><UiIcon name="check" />{{ descriptions[scope]?.title }}</dt>
+            <dd>{{ descriptions[scope]?.description }}</dd>
+          </div>
         </dl>
         <div class="actions"><button class="primary" :disabled="busy" @click="decide(true)">允许并继续</button><button :disabled="busy" @click="decide(false)">拒绝</button></div>
       </template>

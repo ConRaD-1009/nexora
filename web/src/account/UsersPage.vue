@@ -5,6 +5,7 @@ import { nextTick, onMounted, ref } from 'vue'
 import { api, ApiError } from '../api'
 import ConfirmDialog, { type Confirmation } from '../ui/ConfirmDialog.vue'
 import DataList from '../ui/DataList.vue'
+import LoadingStatus from '../ui/LoadingStatus.vue'
 import PageHeader from '../ui/PageHeader.vue'
 import StatusBadge from '../ui/StatusBadge.vue'
 import TaskFeedback from '../ui/TaskFeedback.vue'
@@ -107,11 +108,11 @@ onMounted(() => void run(load))
     <section class="panel"><button class="primary" @click="emit('back')">返回工作台</button></section>
   </template>
   <template v-else>
-    <PageHeader title="用户" description="邀请成员、管理账户状态和撤销会话。" />
+    <PageHeader title="用户" :pending="busy && !!members" description="邀请成员、管理账户状态和撤销会话。" />
     <TaskFeedback :message="error" tone="error" />
     <TaskFeedback :message="message" tone="info" />
     <section v-if="!members" class="panel" :aria-busy="busy">
-      <p v-if="busy" role="status">正在获取用户…</p>
+      <LoadingStatus v-if="busy">正在获取用户…</LoadingStatus>
       <button v-else class="primary" @click="run(load)">重新获取用户</button>
     </section>
     <div v-else class="stack">

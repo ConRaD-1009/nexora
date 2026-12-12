@@ -4,6 +4,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { api, ApiError } from '../api'
 import DataList from '../ui/DataList.vue'
+import LoadingStatus from '../ui/LoadingStatus.vue'
 import PageHeader from '../ui/PageHeader.vue'
 import StatusBadge from '../ui/StatusBadge.vue'
 import TaskFeedback from '../ui/TaskFeedback.vue'
@@ -52,7 +53,7 @@ onMounted(() => void search())
     <section class="panel"><button class="primary" @click="emit('back')">返回设置</button></section>
   </template>
   <template v-else>
-    <PageHeader title="审计" description="查看人员执行的操作及其结果。" />
+    <PageHeader title="审计" :pending="loading && !!records" description="查看人员执行的操作及其结果。" />
     <section class="panel">
       <form class="operation-filters" @submit.prevent="search">
         <label>操作者<input v-model="actor" maxlength="80" /></label>
@@ -62,7 +63,7 @@ onMounted(() => void search())
       <p class="muted">按时间倒序显示最近 50 条匹配的记录。</p>
       <TaskFeedback :message="problem" tone="error" />
       <button v-if="problem" :disabled="loading" @click="search">重新获取记录</button>
-      <p v-if="loading && !records" role="status">正在获取记录…</p>
+      <LoadingStatus v-if="loading && !records">正在获取记录…</LoadingStatus>
       <div v-if="records?.length" class="operations-grid operations-labels" aria-hidden="true"><span v-for="item in headers" :key="item">{{ item }}</span></div>
       <DataList v-if="records" label="审计记录" :empty="matches" :empty-text="zero">
         <li v-for="item in records" :key="item.id" class="operations-grid">

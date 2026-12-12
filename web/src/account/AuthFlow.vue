@@ -4,6 +4,7 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { api, ApiError, loginPasskey, supportsPasskeys } from '../api'
 import PageHeader from '../ui/PageHeader.vue'
+import TaskButton from '../ui/TaskButton.vue'
 import TaskFeedback from '../ui/TaskFeedback.vue'
 import UiIcon from '../ui/UiIcon.vue'
 import { errorText, newPasswordError, type User } from './types'
@@ -14,7 +15,8 @@ const props = defineProps<{ setup: boolean; notice?: string }>()
 const emit = defineEmits<{ authenticated: [user: User]; 'setup-complete': [] }>()
 const step = ref<Step>(props.setup ? 'verify' : 'login')
 const recovery = ref(false)
-const busy = ref(false)
+const pending = ref<Step | 'passkey'>()
+const busy = computed(() => !!pending.value)
 const name = ref('')
 const password = ref('')
 const code = ref('')
@@ -61,12 +63,12 @@ watch(() => props.setup, (required) => {
 
 async function run(action: () => Promise<void>) {
   if (busy.value) return
-  busy.value = true
+  pending.value = action === signInWithPasskey ? 'passkey' : step.value
   error.value = ''
   message.value = ''
   try { await action() }
   catch (reason) { error.value = errorText(reason) }
-  finally { busy.value = false }
+  finally { pending.value = undefined }
 }
 
 function completed() {
@@ -210,7 +212,7 @@ function toggleRecovery() {
 
     <form v-if="step === 'verify'" @submit.prevent="run(verify)">
       <label>一次性首装码<input ref="codeInput" v-model="code" type="password" autocomplete="off" spellcheck="false" required /></label>
-      <button class="primary" :disabled="busy">{{ busy ? '正在验证…' : '验证首装码' }}</button>
+      <TaskButton class="primary" :pending="pending === 'verify'" pending-text="正在验证…">验证首装码</TaskButton>
     </form>
 
     <form v-else-if="step === 'create' || step === 'enroll'" :key="step" @submit.prevent="run(saveAccount)">
@@ -218,15 +220,15 @@ function toggleRecovery() {
       <label v-else>一次性邀请或重置码<input ref="codeInput" v-model="code" type="password" autocomplete="off" required /></label>
       <label>新密码<input ref="passInput" v-model="password" type="password" autocomplete="new-password" aria-describedby="new-password-hint" required /></label>
       <p id="new-password-hint" class="field-hint">使用 12 到 256 字节，支持密码管理器和粘贴。</p>
-      <button class="primary" :disabled="busy">{{ busy ? '正在保存…' : step === 'create' ? '创建管理员并进入工作台' : '设置密码' }}</button>
+      <TaskButton class="primary" :pending="pending === step" pending-text="正在保存…">{{ step === 'create' ? '创建管理员并进入工作台' : '设置密码' }}</TaskButton>
       <button type="button" class="plain" :disabled="busy" @click="go(step === 'create' ? 'verify' : 'login')">{{ step === 'create' ? '返回首装码验证' : '返回登录' }}</button>
     </form>
 
     <form v-else-if="step === 'login'" @submit.prevent="run(signIn)">
       <label>用户名<input ref="nameInput" v-model="name" autocomplete="username" autocapitalize="none" required /></label>
       <label>密码<input ref="passInput" v-model="password" type="password" autocomplete="current-password" required /></label>
-      <button class="primary" :disabled="busy">{{ busy ? '正在登录…' : '登录' }}</button>
-      <button v-if="passkeys" type="button" :disabled="busy" @click="run(signInWithPasskey)">使用通行密钥</button>
+      <TaskButton class="primary" :disabled="busy" :pending="pending === 'login'" pending-text="正在登录…">登录</TaskButton>
+      <TaskButton v-if="passkeys" type="button" :disabled="busy" :pending="pending === 'passkey'" pending-text="正在验证…" @click="run(signInWithPasskey)">使用通行密钥</TaskButton>
       <button type="button" class="plain auth-secondary" :disabled="busy" @click="go('enroll')">使用邀请或重置码</button>
     </form>
 
@@ -236,7 +238,7 @@ function toggleRecovery() {
           :autocomplete="recovery ? 'off' : 'one-time-code'" :inputmode="recovery ? undefined : 'numeric'"
           :pattern="recovery ? undefined : '[0-9]{6}'" spellcheck="false" required />
       </label>
-      <button class="primary" :disabled="busy">{{ busy ? '正在验证…' : '验证并登录' }}</button>
+      <TaskButton class="primary" :pending="pending === 'mfa'" pending-text="正在验证…">验证并登录</TaskButton>
       <div class="split">
         <button type="button" class="plain" :disabled="busy" @click="go('login')">返回登录</button>
         <button type="button" class="plain" :disabled="busy" @click="toggleRecovery">{{ recovery ? '使用验证码' : '使用恢复码' }}</button>
