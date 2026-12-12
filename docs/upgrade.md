@@ -46,16 +46,16 @@ gpg --list-secret-keys --fingerprint
 
 # 把下方占位值替换成上一条命令显示的完整指纹。
 FINGERPRINT=替换为完整指纹
-gpg --armor --export "$FINGERPRINT" > packaging/debian/keys/nexora-release.asc
+gpg --armor --export "$FINGERPRINT" > key/nexora-release.asc
 export GPG_TTY="$(tty)"
 NEXORA_DEB_REVISION=1 NEXORA_SIGNING_KEY="$FINGERPRINT" ./packaging/debian/build.sh
 ```
 
-`NEXORA_SIGNING_KEY` 指定给本次安装包签名的本地私钥，`packaging/debian/keys/nexora-release.asc` 指定安装后用于验证后续包的公开证书，两者可不同。私有发行构建可用 `NEXORA_RELEASE_PUBLIC_KEY` 指定另一份 ASCII 公钥文件。签名构建须同时提供内置公钥；无签名时仍可生成普通安装包，但不能用于网页升级。包版本来自 `Cargo.toml` 和 `NEXORA_DEB_REVISION`，每次可安装的发布都需提高版本。
+`NEXORA_SIGNING_KEY` 指定给本次安装包签名的本地私钥。安装后用于验证后续包的 ASCII 公钥按顺序从 `NEXORA_RELEASE_PUBLIC_KEY` 指定的文件、`packaging/debian/keys/nexora-release.asc`、仓库中的 `key/nexora-release.asc` 选取。签名私钥与内置公钥可以对应不同的密钥。签名构建须同时提供内置公钥。无签名构建仍可生成普通安装包。网页升级要求候选包带有有效签名。包版本来自 `Cargo.toml` 和 `NEXORA_DEB_REVISION`，每次可安装的发布都需提高版本。
 
 ### 从旧密钥换到新密钥
 
-1. 生成新密钥，用新指纹导出的公钥替换项目中的 `nexora-release.asc`。
+1. 生成新密钥，用新指纹导出的公钥替换打包使用的公钥文件。使用仓库公钥时替换 `key/nexora-release.asc`。
 2. 构建版本更高的**过渡包**，但 `NEXORA_SIGNING_KEY` 仍填写旧指纹。发布此包和对应签名。实例先用当前的旧公钥验证整个包；验证通过并安装后，才改用包内的新公钥。未签名的候选包或签名不受信任的包不能改变信任。
 3. 实例完成过渡升级后，后续包内仍保留新公钥，用新指纹签名即可。若需给未及时安装过渡包的实例留出窗口，可以同时设置 `NEXORA_SIGNING_KEY=旧指纹` 和 `NEXORA_SECONDARY_SIGNING_KEY=新指纹`，把两个签名写入**同一个** `.deb.asc`；任一当前受信任的签名通过即可升级。
 4. 停用旧签名后，仍只信任旧密钥的实例不能直接跳到仅由新密钥签名的版本。应先上传保留的过渡包及其签名，再升级到当前版本。使用主机覆盖公钥环的实例由管理员手工更新信任，不随包替换。

@@ -32,6 +32,9 @@ mkdir -p "$stage/DEBIAN" "$work/debian"
 signer="${NEXORA_SIGNING_KEY:-}"
 secondary_signer="${NEXORA_SECONDARY_SIGNING_KEY:-}"
 public_key="${NEXORA_RELEASE_PUBLIC_KEY:-$packaging/keys/nexora-release.asc}"
+if [[ -z "${NEXORA_RELEASE_PUBLIC_KEY:-}" && ! -e "$public_key" && ! -L "$public_key" ]]; then
+    public_key="$root/key/nexora-release.asc"
+fi
 if [[ -n "$secondary_signer" && -z "$signer" ]]; then
     echo "指定第二个签名密钥前，须先设置 NEXORA_SIGNING_KEY。" >&2
     exit 1
